@@ -23,12 +23,13 @@
 #ifdef HAVE_STDBOOL_H
 # include <stdbool.h>
 #else
-# include "compat/stdbool.h"
+# include <compat/stdbool.h>
 #endif
+#include <unistd.h>
 
-#include "sudo_compat.h"
-#include "sudo_util.h"
-#include "sudo_fatal.h"
+#include <sudo_compat.h>
+#include <sudo_util.h>
+#include <sudo_fatal.h>
 
 sudo_dso_public int main(int argc, char *argv[]);
 
@@ -61,11 +62,23 @@ int
 main(int argc, char *argv[])
 {
     struct strtobool_data *d;
-    int errors = 0;
-    int ntests = 0;
-    int value;
+    int errors = 0, ntests = 0;
+    int ch, value;
 
     initprogname(argc > 0 ? argv[0] : "strtobool_test");
+
+    while ((ch = getopt(argc, argv, "v")) != -1) {
+	switch (ch) {
+	case 'v':
+	    /* ignore */
+	    break;
+	default:
+	    fprintf(stderr, "usage: %s [-v]\n", getprogname());
+	    return EXIT_FAILURE;
+	}
+    }
+    argc -= optind;
+    argv += optind;
 
     for (d = strtobool_data; d->bool_str != NULL; d++) {
 	ntests++;

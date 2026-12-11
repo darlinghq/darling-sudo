@@ -43,7 +43,7 @@
 #endif /* __hpux */
 #include <prot.h>
 
-#include "sudoers.h"
+#include <sudoers.h>
 #include "sudo_auth.h"
 
 #ifdef __alpha
@@ -51,9 +51,14 @@ extern int crypt_type;
 #endif
 
 int
-sudo_secureware_init(struct passwd *pw, sudo_auth *auth)
+sudo_secureware_init(const struct sudoers_context *ctx, struct passwd *pw,
+    sudo_auth *auth)
 {
     debug_decl(sudo_secureware_init, SUDOERS_DEBUG_AUTH);
+
+    /* Only initialize once. */
+    if (auth->data != NULL)
+	debug_return_int(AUTH_SUCCESS);
 
 #ifdef __alpha
     if (crypt_type == INT_MAX)
@@ -63,11 +68,12 @@ sudo_secureware_init(struct passwd *pw, sudo_auth *auth)
     sudo_setspent();
     auth->data = sudo_getepw(pw);
     sudo_endspent();
-    debug_return_int(auth->data ? AUTH_SUCCESS : AUTH_FATAL);
+    debug_return_int(auth->data ? AUTH_SUCCESS : AUTH_ERROR);
 }
 
 int
-sudo_secureware_verify(struct passwd *pw, char *pass, sudo_auth *auth, struct sudo_conv_callback *callback)
+sudo_secureware_verify(const struct sudoers_context *ctx, struct passwd *pw,
+    const char *pass, sudo_auth *auth, struct sudo_conv_callback *callback)
 {
     char *pw_epasswd = auth->data;
     char *epass = NULL;
@@ -96,7 +102,8 @@ sudo_secureware_verify(struct passwd *pw, char *pass, sudo_auth *auth, struct su
 }
 
 int
-sudo_secureware_cleanup(struct passwd *pw, sudo_auth *auth, bool force)
+sudo_secureware_cleanup(const struct sudoers_context *ctx, struct passwd *pw,
+    sudo_auth *auth, bool force)
 {
     char *pw_epasswd = auth->data;
     debug_decl(sudo_secureware_cleanup, SUDOERS_DEBUG_AUTH);

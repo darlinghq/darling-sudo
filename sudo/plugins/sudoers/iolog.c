@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: ISC
  *
- * Copyright (c) 2009-2020 Todd C. Miller <Todd.Miller@sudo.ws>
+ * Copyright (c) 2009-2022 Todd C. Miller <Todd.Miller@sudo.ws>
  *
  * Permission to use, copy, modify, and distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -39,10 +39,13 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
-#include "sudoers.h"
-#include "sudo_eventlog.h"
-#include "sudo_iolog.h"
-#include "log_client.h"
+#include <sudoers.h>
+#include <sudo_eventlog.h>
+#include <sudo_iolog.h>
+#include <strlist.h>
+#ifdef SUDOERS_LOG_CLIENT
+# include <log_client.h>
+#endif
 
 static struct iolog_file iolog_files[] = {
     { false },	/* IOFD_STDIN */
@@ -54,7 +57,7 @@ static struct iolog_file iolog_files[] = {
 };
 
 static struct sudoers_io_operations {
-    int (*open)(struct timespec *now);
+    int (*open)(struct timespec *start_time);
     void (*close)(int exit_status, int error, const char **errstr);
     int (*log)(int event, const char *buf, unsigned int len,
 	struct timespec *delay, const char **errstr);
@@ -64,13 +67,12 @@ static struct sudoers_io_operations {
 	const char **errstr);
 } io_operations;
 
-#ifdef SUDOERS_LOG_CLIENT
-static struct client_closure *client_closure;
-#endif
 static struct log_details iolog_details;
 static bool warned = false;
+static bool log_passwords = true;
 static int iolog_dir_fd = -1;
 static struct timespec last_time;
+static void *passprompt_regex_handle;
 static void sudoers_io_setops(void);
 
 /* sudoers_io is declared at the end of this file. */
@@ -80,13 +82,14 @@ extern sudo_dso_public struct io_plugin sudoers_io;
  * Sudoers callback for maxseq Defaults setting.
  */
 bool
-cb_maxseq(const union sudo_defs_val *sd_un)
+cb_maxseq(struct sudoers_context *ctx, const char *file,
+    int line, int column, const union sudo_defs_val *sd_un, int op)
 {
     const char *errstr;
     unsigned int value;
     debug_decl(cb_maxseq, SUDOERS_DEBUG_UTIL);
 
-    value = sudo_strtonum(sd_un->str, 0, SESSID_MAX, &errstr);
+    value = (unsigned int)sudo_strtonum(sd_un->str, 0, SESSID_MAX, &errstr);
     if (errstr != NULL) {
         if (errno != ERANGE) {
             sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
@@ -104,7 +107,8 @@ cb_maxseq(const union sudo_defs_val *sd_un)
  * Sudoers callback for iolog_user Defaults setting.
  */
 bool
-cb_iolog_user(const union sudo_defs_val *sd_un)
+cb_iolog_user(struct sudoers_context *ctx, const char *file,
+    int line, int column, const union sudo_defs_val *sd_un, int op)
 {
     const char *name = sd_un->str;
     struct passwd *pw;
@@ -115,7 +119,7 @@ cb_iolog_user(const union sudo_defs_val *sd_un)
 	iolog_set_owner(ROOT_UID, ROOT_GID);
     } else {
 	if ((pw = sudo_getpwnam(name)) == NULL) {
-	    log_warningx(SLOG_SEND_MAIL, N_("unknown user: %s"), name);
+	    log_warningx(ctx, SLOG_SEND_MAIL, N_("unknown user %s"), name);
 	    debug_return_bool(false);
 	}
 	iolog_set_owner(pw->pw_uid, pw->pw_gid);
@@ -129,7 +133,8 @@ cb_iolog_user(const union sudo_defs_val *sd_un)
  * Look up I/O log group-ID from group name.
  */
 bool
-cb_iolog_group(const union sudo_defs_val *sd_un)
+cb_iolog_group(struct sudoers_context *ctx, const char *file,
+    int line, int column, const union sudo_defs_val *sd_un, int op)
 {
     const char *name = sd_un->str;
     struct group *gr;
@@ -140,7 +145,7 @@ cb_iolog_group(const union sudo_defs_val *sd_un)
 	iolog_set_gid(ROOT_GID);
     } else {
 	if ((gr = sudo_getgrnam(name)) == NULL) {
-	    log_warningx(SLOG_SEND_MAIL, N_("unknown group: %s"), name);
+	    log_warningx(ctx, SLOG_SEND_MAIL, N_("unknown group %s"), name);
 	    debug_return_bool(false);
 	}
 	iolog_set_gid(gr->gr_gid);
@@ -154,7 +159,8 @@ cb_iolog_group(const union sudo_defs_val *sd_un)
  * Sudoers callback for iolog_mode Defaults setting.
  */
 bool
-cb_iolog_mode(const union sudo_defs_val *sd_un)
+cb_iolog_mode(struct sudoers_context *ctx, const char *file,
+    int line, int column, const union sudo_defs_val *sd_un, int op)
 {
     iolog_set_mode(sd_un->mode);
     return true;
@@ -191,10 +197,12 @@ free_iolog_details(void)
 
     if (iolog_details.evlog != NULL) {
 	/* We only make a shallow copy of argv and envp. */
-	free(iolog_details.evlog->argv);
-	iolog_details.evlog->argv = NULL;
-	free(iolog_details.evlog->envp);
-	iolog_details.evlog->envp = NULL;
+	free(iolog_details.evlog->runargv);
+	iolog_details.evlog->runargv = NULL;
+	free(iolog_details.evlog->runenv);
+	iolog_details.evlog->runenv = NULL;
+	free(iolog_details.evlog->submitenv);
+	iolog_details.evlog->submitenv = NULL;
 	eventlog_free(iolog_details.evlog);
     }
     str_list_free(iolog_details.log_servers);
@@ -228,10 +236,11 @@ deserialize_stringlist(const char *s)
 	    continue;
 	if ((str = malloc(sizeof(*str))) == NULL)
 	    goto bad;
-	if ((str->str = strndup(cp, (ep - cp))) == NULL) {
+	if ((str->str = strndup(cp, (size_t)(ep - cp))) == NULL) {
 	    free(str);
 	    goto bad;
 	}
+	unescape_string(str->str);
 	STAILQ_INSERT_TAIL(strlist, str, entries);
     }
     if (STAILQ_EMPTY(strlist))
@@ -245,18 +254,52 @@ bad:
 }
 
 /*
+ * Set passprompt regex filter based on a comma-separated string.
+ * Returns a passprompt regex handle pointer.
+ */
+static void *
+set_passprompt_regex(const char *cstr)
+{
+    void *handle;
+    char *cp, *str, *last = NULL;
+    debug_decl(set_passprompt_regex, SUDOERS_DEBUG_UTIL);
+
+    handle = iolog_pwfilt_alloc();
+    str = strdup(cstr);
+    if (handle == NULL || str == NULL) {
+	sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	goto bad;
+    }
+
+    for ((cp = strtok_r(str, ",", &last)); cp != NULL;
+	    (cp = strtok_r(NULL, ",", &last))) {
+	unescape_string(cp);
+	if (!iolog_pwfilt_add(handle, cp))
+	    goto bad;
+    }
+
+    free(str);
+    debug_return_ptr(handle);
+bad:
+    free(str);
+    iolog_pwfilt_free(handle);
+    debug_return_ptr(NULL);
+}
+
+/*
  * Pull out I/O log related data from user_info and command_info arrays.
  * Returns true if I/O logging is enabled, false if not and -1 on error.
  */
-int
+static int
 iolog_deserialize_info(struct log_details *details, char * const user_info[],
     char * const command_info[], char * const argv[], char * const user_env[])
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     struct eventlog *evlog;
     const char *runas_uid_str = "0", *runas_euid_str = NULL;
     const char *runas_gid_str = "0", *runas_egid_str = NULL;
     const char *errstr;
-    char idbuf[MAX_UID_T_LEN + 2];
+    char idbuf[STRLEN_MAX_UNSIGNED(uid_t) + 2];
     char * const *cur;
     struct passwd *pw;
     struct group *gr;
@@ -271,19 +314,20 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
     evlog->columns = 80;
     evlog->runuid = ROOT_UID;
     evlog->rungid = 0;
-    sudo_gettime_real(&evlog->submit_time);
+    sudo_gettime_real(&evlog->event_time);
 
     for (cur = user_info; *cur != NULL; cur++) {
 	switch (**cur) {
 	case 'c':
 	    if (strncmp(*cur, "cols=", sizeof("cols=") - 1) == 0) {
-		int n = sudo_strtonum(*cur + sizeof("cols=") - 1, 1, INT_MAX,
-		    NULL);
+		int n = (int)sudo_strtonum(*cur + sizeof("cols=") - 1, 1,
+		    INT_MAX, NULL);
 		if (n > 0)
 		    evlog->columns = n;
 		continue;
 	    }
 	    if (strncmp(*cur, "cwd=", sizeof("cwd=") - 1) == 0) {
+		free(evlog->cwd);
 		evlog->cwd = strdup(*cur + sizeof("cwd=") - 1);
 		if (evlog->cwd == NULL)
 		    goto oom;
@@ -292,6 +336,7 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 	    break;
 	case 'h':
 	    if (strncmp(*cur, "host=", sizeof("host=") - 1) == 0) {
+		free(evlog->submithost);
 		evlog->submithost = strdup(*cur + sizeof("host=") - 1);
 		if (evlog->submithost == NULL)
 		    goto oom;
@@ -300,8 +345,8 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 	    break;
 	case 'l':
 	    if (strncmp(*cur, "lines=", sizeof("lines=") - 1) == 0) {
-		int n = sudo_strtonum(*cur + sizeof("lines=") - 1, 1, INT_MAX,
-		    NULL);
+		int n = (int)sudo_strtonum(*cur + sizeof("lines=") - 1, 1,
+		    INT_MAX, NULL);
 		if (n > 0)
 		    evlog->lines = n;
 		continue;
@@ -309,6 +354,7 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 	    break;
 	case 't':
 	    if (strncmp(*cur, "tty=", sizeof("tty=") - 1) == 0) {
+		free(evlog->ttyname);
 		evlog->ttyname = strdup(*cur + sizeof("tty=") - 1);
 		if (evlog->ttyname == NULL)
 		    goto oom;
@@ -317,6 +363,7 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 	    break;
 	case 'u':
 	    if (strncmp(*cur, "user=", sizeof("user=") - 1) == 0) {
+		free(evlog->submituser);
 		evlog->submituser = strdup(*cur + sizeof("user=") - 1);
 		if (evlog->submituser == NULL)
 		    goto oom;
@@ -330,12 +377,14 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 	switch (**cur) {
 	case 'c':
 	    if (strncmp(*cur, "command=", sizeof("command=") - 1) == 0) {
+		free(evlog->command);
 		evlog->command = strdup(*cur + sizeof("command=") - 1);
 		if (evlog->command == NULL)
 		    goto oom;
 		continue;
 	    }
 	    if (strncmp(*cur, "chroot=", sizeof("chroot=") - 1) == 0) {
+		free(evlog->runchroot);
 		evlog->runchroot = strdup(*cur + sizeof("chroot=") - 1);
 		if (evlog->runchroot == NULL)
 		    goto oom;
@@ -349,12 +398,10 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 		continue;
 	    }
 	    if (strncmp(*cur, "iolog_path=", sizeof("iolog_path=") - 1) == 0) {
+		free(evlog->iolog_path);
 		evlog->iolog_path = strdup(*cur + sizeof("iolog_path=") - 1);
 		if (evlog->iolog_path == NULL)
 		    goto oom;
-		evlog->iolog_file = strrchr(evlog->iolog_path, '/');
-		if (evlog->iolog_file != NULL)
-		    evlog->iolog_file++;
 		continue;
 	    }
 	    if (strncmp(*cur, "iolog_stdin=", sizeof("iolog_stdin=") - 1) == 0) {
@@ -436,6 +483,16 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 	    }
 	    break;
 	case 'l':
+	    if (strncmp(*cur, "log_passwords=", sizeof("log_passwords=") - 1) == 0) {
+		int val = sudo_strtobool(*cur + sizeof("log_passwords=") - 1);
+		if (val != -1) {
+		    log_passwords = val;
+		} else {
+		    sudo_debug_printf(SUDO_DEBUG_WARN,
+			"%s: unable to parse %s", __func__, *cur);
+		}
+		continue;
+	    }
 	    if (strncmp(*cur, "log_servers=", sizeof("log_servers=") - 1) == 0) {
 		details->log_servers =
 		    deserialize_stringlist(*cur + sizeof("log_servers=") - 1);
@@ -444,7 +501,7 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 		continue;
 	    }
 	    if (strncmp(*cur, "log_server_timeout=", sizeof("log_server_timeout=") - 1) == 0) {
-		details->server_timeout.tv_sec =
+		details->server_timeout.tv_sec = (time_t)
 		    sudo_strtonum(*cur + sizeof("log_server_timeout=") - 1, 1,
 		    TIME_T_MAX, NULL);
 		continue;
@@ -461,18 +518,21 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
             }
 #if defined(HAVE_OPENSSL)
             if (strncmp(*cur, "log_server_cabundle=", sizeof("log_server_cabundle=") - 1) == 0) {
+		free(details->ca_bundle);
                 details->ca_bundle = strdup(*cur + sizeof("log_server_cabundle=") - 1);
 		if (details->ca_bundle == NULL)
 		    goto oom;
                 continue;
             }
             if (strncmp(*cur, "log_server_peer_cert=", sizeof("log_server_peer_cert=") - 1) == 0) {
+		free(details->cert_file);
                 details->cert_file = strdup(*cur + sizeof("log_server_peer_cert=") - 1);
 		if (details->cert_file == NULL)
 		    goto oom;
                 continue;
             }
             if (strncmp(*cur, "log_server_peer_key=", sizeof("log_server_peer_key=") - 1) == 0) {
+		free(details->key_file);
                 details->key_file = strdup(*cur + sizeof("log_server_peer_key=") - 1);
 		if (details->key_file == NULL)
 		    goto oom;
@@ -481,7 +541,7 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
             if (strncmp(*cur, "log_server_verify=", sizeof("log_server_verify=") - 1) == 0) {
                 int val = sudo_strtobool(*cur + sizeof("log_server_verify=") - 1);
                 if (val != -1) {
-                    details->keepalive = val;
+                    details->verify_server = val;
                 } else {
                     sudo_debug_printf(SUDO_DEBUG_WARN,
                         "%s: unable to parse %s", __func__, *cur);
@@ -494,8 +554,17 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 	    if (strncmp(*cur, "maxseq=", sizeof("maxseq=") - 1) == 0) {
 		union sudo_defs_val sd_un;
 		sd_un.str = *cur + sizeof("maxseq=") - 1;
-		cb_maxseq(&sd_un);
+		cb_maxseq(NULL, "policy", -1, -1, &sd_un, true);
 		continue;
+	    }
+	    break;
+	case 'p':
+	    if (strncmp(*cur, "passprompt_regex=", sizeof("passprompt_regex=") - 1) == 0) {
+		iolog_pwfilt_free(passprompt_regex_handle);
+		passprompt_regex_handle =
+		    set_passprompt_regex(*cur + sizeof("passprompt_regex=") - 1);
+		if (passprompt_regex_handle == NULL)
+		    debug_return_int(-1);
 	    }
 	    break;
 	case 'r':
@@ -516,23 +585,37 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 		continue;
 	    }
 	    if (strncmp(*cur, "runcwd=", sizeof("runcwd=") - 1) == 0) {
+		free(evlog->runcwd);
 		evlog->runcwd = strdup(*cur + sizeof("runcwd=") - 1);
 		if (evlog->runcwd == NULL)
 		    goto oom;
 		continue;
 	    }
 	    break;
+	case 's':
+	    if (strncmp(*cur, "source=", sizeof("source=") - 1) == 0) {
+		free(evlog->source);
+		evlog->source = strdup(*cur + sizeof("source=") - 1);
+		if (evlog->source == NULL)
+		    goto oom;
+		continue;
+	    }
 	}
     }
 
     if (argv != NULL) {
-	evlog->argv = copy_vector_shallow(argv);
-	if (evlog->argv == NULL)
+	evlog->runargv = copy_vector_shallow(argv);
+	if (evlog->runargv == NULL)
 	    goto oom;
     }
     if (user_env != NULL) {
-	evlog->envp = copy_vector_shallow(user_env);
-	if (evlog->envp ==  NULL)
+	evlog->runenv = copy_vector_shallow(user_env);
+	if (evlog->runenv ==  NULL)
+	    goto oom;
+    }
+    if (ctx->user.envp != NULL) {
+	evlog->submitenv = copy_vector_shallow(ctx->user.envp);
+	if (evlog->submitenv ==  NULL)
 	    goto oom;
     }
 
@@ -561,6 +644,7 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
     pw = sudo_getpwuid(evlog->runuid);
     if (pw != NULL) {
 	gid_t pw_gid = pw->pw_gid;
+	free(evlog->runuser);
 	evlog->runuser = strdup(pw->pw_name);
 	sudo_pw_delref(pw);
 	if (evlog->runuser == NULL)
@@ -568,6 +652,7 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 	if (evlog->rungid != pw_gid) {
 	    gr = sudo_getgrgid(evlog->rungid);
 	    if (gr != NULL) {
+		free(evlog->rungroup);
 		evlog->rungroup = strdup(gr->gr_name);
 		sudo_gr_delref(gr);
 		if (evlog->rungroup == NULL)
@@ -575,6 +660,7 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
 	    } else {
 		idbuf[0] = '#';
 		strlcpy(&idbuf[1], runas_gid_str, sizeof(idbuf) - 1);
+		free(evlog->rungroup);
 		evlog->rungroup = strdup(idbuf);
 		if (evlog->rungroup == NULL)
 		    goto oom;
@@ -583,6 +669,7 @@ iolog_deserialize_info(struct log_details *details, char * const user_info[],
     } else {
 	idbuf[0] = '#';
 	strlcpy(&idbuf[1], runas_uid_str, sizeof(idbuf) - 1);
+	free(evlog->runuser);
 	evlog->runuser = strdup(idbuf);
 	if (evlog->runuser == NULL)
 	    goto oom;
@@ -598,36 +685,32 @@ oom:
 }
 
 static int
-sudoers_io_open_local(struct timespec *now)
+sudoers_io_open_local(struct timespec *start_time)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     struct eventlog *evlog = iolog_details.evlog;
     int i, ret = -1;
-    size_t len;
     debug_decl(sudoers_io_open_local, SUDOERS_DEBUG_PLUGIN);
 
     /* If no I/O log path defined we need to figure it out ourselves. */
     if (evlog->iolog_path == NULL) {
+	int len;
+
 	/* Get next session ID and convert it into a path. */
-	const size_t pathlen = sizeof(_PATH_SUDO_IO_LOGDIR "/00/00/00");
-	if ((evlog->iolog_path = malloc(pathlen)) == NULL) {
-	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
-	    goto done;
-	}
-	len = strlcpy(evlog->iolog_path, _PATH_SUDO_IO_LOGDIR, pathlen);
-	if (len + strlen("/00/00/00") >= pathlen) {
-	    sudo_warnx(U_("internal error, %s overflow"), __func__);
-	    goto done;
-	}
-	if (!iolog_nextid(evlog->iolog_path, evlog->sessid)) {
-	    log_warning(SLOG_SEND_MAIL, N_("unable to update sequence file"));
+	if (!iolog_nextid(_PATH_SUDO_IO_LOGDIR, evlog->sessid)) {
+	    log_warning(ctx, SLOG_SEND_MAIL,
+		N_("unable to update sequence file"));
 	    warned = true;
 	    goto done;
 	}
-	(void)snprintf(evlog->iolog_path + strlen(_PATH_SUDO_IO_LOGDIR),
-	    pathlen - strlen(_PATH_SUDO_IO_LOGDIR),
-	    "/%c%c/%c%c/%c%c", evlog->sessid[0], evlog->sessid[1],
-	    evlog->sessid[2], evlog->sessid[3], evlog->sessid[4],
-	    evlog->sessid[5]);
+	len = asprintf(&evlog->iolog_path, "%s/%c%c/%c%c/%c%c",
+	    _PATH_SUDO_IO_LOGDIR,
+	    evlog->sessid[0], evlog->sessid[1], evlog->sessid[2],
+	    evlog->sessid[3], evlog->sessid[4], evlog->sessid[5]);
+	if (len == -1) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    goto done;
+	}
     }
 
     /*
@@ -635,21 +718,21 @@ sudoers_io_open_local(struct timespec *now)
      * Calls mkdtemp() if iolog_path ends in XXXXXX.
      */
     if (!iolog_mkpath(evlog->iolog_path)) {
-	log_warning(SLOG_SEND_MAIL, "%s", evlog->iolog_path);
+	log_warning(ctx, SLOG_SEND_MAIL, "%s", evlog->iolog_path);
 	warned = true;
 	goto done;
     }
 
     iolog_dir_fd = iolog_openat(AT_FDCWD, evlog->iolog_path, O_RDONLY);
     if (iolog_dir_fd == -1) {
-	log_warning(SLOG_SEND_MAIL, "%s", evlog->iolog_path);
+	log_warning(ctx, SLOG_SEND_MAIL, "%s", evlog->iolog_path);
 	warned = true;
 	goto done;
     }
 
     /* Write log file with user and command details. */
     if (!iolog_write_info_file(iolog_dir_fd, iolog_details.evlog)) {
-	log_warningx(SLOG_SEND_MAIL,
+	log_warningx(ctx, SLOG_SEND_MAIL,
 	    N_("unable to write to I/O log file: %s"), strerror(errno));
 	warned = true;
 	goto done;
@@ -658,7 +741,7 @@ sudoers_io_open_local(struct timespec *now)
     /* Create the timing and I/O log files. */
     for (i = 0; i < IOFD_MAX; i++) {
 	if (!iolog_open(&iolog_files[i], iolog_dir_fd, i, "w")) {
-	    log_warning(SLOG_SEND_MAIL, N_("unable to create %s/%s"),
+	    log_warning(ctx, SLOG_SEND_MAIL, N_("unable to create %s/%s"),
 		evlog->iolog_path, iolog_fd_to_name(i));
 	    warned = true;
 	    goto done;
@@ -673,13 +756,13 @@ done:
 
 #ifdef SUDOERS_LOG_CLIENT
 static int
-sudoers_io_open_remote(struct timespec *now)
+sudoers_io_open_remote(struct timespec *start_time)
 {
     debug_decl(sudoers_io_open_remote, SUDOERS_DEBUG_PLUGIN);
 
     /* Open connection to log server, send hello and accept messages. */
-    client_closure = log_server_open(&iolog_details, now, true, SEND_ACCEPT,
-	NULL, sudoers_io.event_alloc);
+    client_closure = log_server_open(&iolog_details, start_time, true,
+	SEND_ACCEPT, NULL);
     if (client_closure != NULL)
 	debug_return_int(1);
 
@@ -702,6 +785,8 @@ sudoers_io_open(unsigned int version, sudo_conv_t conversation,
 
     sudo_conv = conversation;
     sudo_printf = plugin_printf;
+    if (sudoers_io.event_alloc != NULL)
+	plugin_event_alloc = sudoers_io.event_alloc;
 
     bindtextdomain("sudoers", LOCALEDIR);
 
@@ -719,10 +804,8 @@ sudoers_io_open(unsigned int version, sudo_conv_t conversation,
 	}
     }
 
-    if (!sudoers_debug_register(plugin_path, &debug_files)) {
-	ret = -1;
+    if (!sudoers_debug_register(plugin_path, &debug_files))
 	goto done;
-    }
 
     /* If we have no command (because -V was specified) just return. */
     if (argc == 0)
@@ -786,7 +869,7 @@ done:
 static void
 sudoers_io_close_local(int exit_status, int error, const char **errstr)
 {
-    int i;
+    unsigned int i;
     debug_decl(sudoers_io_close_local, SUDOERS_DEBUG_PLUGIN);
 
     /* Close the files. */
@@ -829,6 +912,7 @@ sudoers_io_close_remote(int exit_status, int error, const char **errstr)
 static void
 sudoers_io_close(int exit_status, int error)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     const char *errstr = NULL;
     debug_decl(sudoers_io_close, SUDOERS_DEBUG_PLUGIN);
 
@@ -837,7 +921,7 @@ sudoers_io_close(int exit_status, int error)
 
     if (errstr != NULL && !warned) {
 	/* Only warn about I/O log file errors once. */
-	log_warningx(SLOG_SEND_MAIL,
+	log_warningx(ctx, SLOG_SEND_MAIL,
 	    N_("unable to write to I/O log file: %s"), errstr);
 	warned = true;
     }
@@ -845,6 +929,8 @@ sudoers_io_close(int exit_status, int error)
     free_iolog_details();
     sudo_freepwcache();
     sudo_freegrcache();
+    iolog_pwfilt_free(passprompt_regex_handle);
+    passprompt_regex_handle = NULL;
 
     /* sudoers_debug_deregister() calls sudo_debug_exit() for us. */
     sudoers_debug_deregister();
@@ -872,6 +958,7 @@ sudoers_io_log_local(int event, const char *buf, unsigned int len,
 {
     struct iolog_file *iol;
     char tbuf[1024];
+    char *newbuf = NULL;
     int ret = -1;
     debug_decl(sudoers_io_log_local, SUDOERS_DEBUG_PLUGIN);
 
@@ -888,8 +975,13 @@ sudoers_io_log_local(int event, const char *buf, unsigned int len,
 	debug_return_int(-1);
     }
 
+    if (!log_passwords && passprompt_regex_handle != NULL) {
+	if (!iolog_pwfilt_run(passprompt_regex_handle, event, buf, len, &newbuf))
+	    debug_return_int(-1);
+    }
+
     /* Write I/O log file entry. */
-    if (iolog_write(iol, buf, len, errstr) == -1)
+    if (iolog_write(iol, newbuf ? newbuf : buf, len, errstr) == -1)
 	goto done;
 
     /* Write timing file entry. */
@@ -907,6 +999,7 @@ sudoers_io_log_local(int event, const char *buf, unsigned int len,
     ret = 1;
 
 done:
+    free(newbuf);
     debug_return_int(ret);
 }
 
@@ -968,6 +1061,7 @@ done:
 static int
 sudoers_io_log(const char *buf, unsigned int len, int event, const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     struct timespec now, delay;
     const char *ioerror = NULL;
     int ret = -1;
@@ -997,7 +1091,7 @@ bad:
 	    }
 	    if (!warned) {
 		/* Only warn about I/O log file errors once. */
-		log_warningx(SLOG_SEND_MAIL,
+		log_warningx(ctx, SLOG_SEND_MAIL,
 		    N_("unable to write to I/O log file: %s"), ioerror);
 		warned = true;
 	    }
@@ -1058,7 +1152,7 @@ sudoers_io_change_winsize_local(unsigned int lines, unsigned int cols,
 	*errstr = strerror(EOVERFLOW);
 	goto done;
     }
-    if (iolog_write(&iolog_files[IOFD_TIMING], tbuf, len, errstr) == -1)
+    if (iolog_write(&iolog_files[IOFD_TIMING], tbuf, (size_t)len, errstr) == -1)
 	goto done;
 
     /* Success. */
@@ -1096,6 +1190,7 @@ sudoers_io_change_winsize_remote(unsigned int lines, unsigned int cols,
 static int
 sudoers_io_change_winsize(unsigned int lines, unsigned int cols, const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     struct timespec now, delay;
     const char *ioerror = NULL;
     int ret = -1;
@@ -1125,7 +1220,7 @@ bad:
 	    }
 	    if (!warned) {
 		/* Only warn about I/O log file errors once. */
-		log_warningx(SLOG_SEND_MAIL,
+		log_warningx(ctx, SLOG_SEND_MAIL,
 		    N_("unable to write to I/O log file: %s"), ioerror);
 		warned = true;
 	    }
@@ -1194,6 +1289,7 @@ sudoers_io_suspend_remote(const char *signame, struct timespec *delay,
 static int
 sudoers_io_suspend(int signo, const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     struct timespec now, delay;
     char signame[SIG2STR_MAX];
     const char *ioerror = NULL;
@@ -1231,7 +1327,7 @@ bad:
 	    }
 	    if (!warned) {
 		/* Only warn about I/O log file errors once. */
-		log_warningx(SLOG_SEND_MAIL,
+		log_warningx(ctx, SLOG_SEND_MAIL,
 		    N_("unable to write to I/O log file: %s"), ioerror);
 		warned = true;
 	    }
@@ -1254,7 +1350,7 @@ sudoers_io_setops(void)
     debug_decl(sudoers_io_setops, SUDOERS_DEBUG_PLUGIN);
 
 #ifdef SUDOERS_LOG_CLIENT
-    if (sudoers_io.event_alloc != NULL && iolog_details.log_servers != NULL) {
+    if (plugin_event_alloc != NULL && iolog_details.log_servers != NULL) {
 	io_operations.open = sudoers_io_open_remote;
 	io_operations.close = sudoers_io_close_remote;
 	io_operations.log = sudoers_io_log_remote;

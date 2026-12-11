@@ -54,7 +54,6 @@ add_darling_static_library(parsesudoers SOURCES
 	sudo/plugins/sudoers/gram.c
 	sudo/plugins/sudoers/hexchar.c
 	sudo/plugins/sudoers/alias.c
-	sudo/plugins/sudoers/base64.c
 	sudo/plugins/sudoers/match_addr.c
 	sudo/plugins/sudoers/toke_util.c
 	sudo/plugins/sudoers/redblack.c
@@ -72,7 +71,6 @@ add_darling_executable(sudo
 	sudo/plugins/sudoers/sudoers.c
 	sudo/plugins/sudoers/goodpath.c
 	sudo/plugins/sudoers/iolog_path.c
-	sudo/plugins/sudoers/parse.c
 	sudo/src/sudo.c
 	sudo/plugins/sudoers/iolog.c
 	sudo/src/net_ifs.c
@@ -117,7 +115,6 @@ add_darling_executable(visudo
 	sudo/plugins/sudoers/locale.c
 	sudo/plugins/sudoers/editor.c
 	sudo/plugins/sudoers/visudo.c
-	sudo/plugins/sudoers/visudo_json.c
 	sudo/plugins/sudoers/sudo_printf.c
 	sudo/plugins/sudoers/find_path.c
 )

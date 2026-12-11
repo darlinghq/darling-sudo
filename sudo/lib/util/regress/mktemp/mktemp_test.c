@@ -15,20 +15,25 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #define SUDO_ERROR_WRAP 0
 
-#include "sudo_compat.h"
-#include "sudo_util.h"
-#include "sudo_fatal.h"
+#include <sudo_compat.h>
+#include <sudo_util.h>
+#include <sudo_fatal.h>
 
 #ifndef MAP_ANON
 # if defined(MAP_ANONYMOUS)
 #  define MAP_ANON MAP_ANONYMOUS
 # endif
+#endif
+
+#ifndef MAP_FAILED
+# define MAP_FAILED ((void *) -1)
 #endif
 
 #define MAX_TEMPLATE_LEN	10
@@ -45,9 +50,9 @@ sudo_dso_public int main(int argc, char *argv[]);
  * reasonable expansion of the template and matches the fd.  Returns true
  * if all the X's were replaced with non-X's
  */
-int
+static int
 check(int fd, char const *kind, char const *path, char const *prefix,
-    size_t plen, char const *suffix, size_t slen, int tlen)
+    size_t plen, char const *suffix, size_t slen, size_t tlen)
 {
 	struct stat sb, fsb;
 	char const *p;
@@ -81,8 +86,8 @@ check(int fd, char const *kind, char const *path, char const *prefix,
 	return 1;
 }
 
-void
-try_mkdtemp(char *p, char const *prefix, int len)
+static void
+try_mkdtemp(char *p, char const *prefix, size_t len)
 {
 	size_t plen = strlen(prefix);
 	int fd, tries, ok;
@@ -100,8 +105,8 @@ try_mkdtemp(char *p, char const *prefix, int len)
 	sudo_fatalx("mkdtemp: exceeded MAX_TRIES");
 }
 
-void
-try_mkstemps(char *p, char const *prefix, int len, char const *suffix)
+static void
+try_mkstemps(char *p, char const *prefix, size_t len, char const *suffix)
 {
 	size_t plen = strlen(prefix);
 	size_t slen = strlen(suffix);
@@ -111,7 +116,7 @@ try_mkstemps(char *p, char const *prefix, int len, char const *suffix)
 		memcpy(p, prefix, plen);
 		memset(p + plen, 'X', len);
 		memcpy(p + plen + len, suffix, slen + 1);
-		fd = mkstemps(p, slen);
+		fd = mkstemps(p, (int)slen);
 		ok = check(fd, "mkstemp", p, prefix, plen, suffix, slen, len);
 		close(fd);
 		unlink(p);
@@ -126,13 +131,28 @@ main(int argc, char *argv[])
 {
 	char cwd[PATH_MAX + 1];
 	char *p;
-	size_t clen;
-	long pg;
-	int i;
+	size_t clen, i;
+	size_t pg;
+	int ch;
 
 	initprogname(argc > 0 ? argv[0] : "mktemp_test");
 
-	pg = sysconf(_SC_PAGESIZE);
+	while ((ch = getopt(argc, argv, "v")) != -1) {
+	    switch (ch) {
+	    case 'v':
+		/* ignore */
+		break;
+	    default:
+		fprintf(stderr, "usage: %s [-v]\n", getprogname());
+		return EXIT_FAILURE;
+	    }
+	}
+	argc -= optind;
+	argv += optind;
+
+	pg = (size_t)sysconf(_SC_PAGESIZE);
+	if (pg == (size_t)-1)
+		sudo_fatal("sysconf(_SC_PAGESIZE)");
 	if (getcwd(cwd, sizeof cwd - 1) == NULL)
 		sudo_fatal("getcwd");
 	clen = strlen(cwd);
@@ -141,10 +161,10 @@ main(int argc, char *argv[])
 #ifdef MAP_ANON
 	p = mmap(NULL, pg * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
 #else
-	i = open("/dev/zero", O_RDWR);
-	if (i == -1)
+	ch = open("/dev/zero", O_RDWR);
+	if (ch == -1)
 		sudo_fatal("/dev/zero");
-	p = mmap(NULL, pg * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE, i, 0);
+	p = mmap(NULL, pg * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE, ch, 0);
 #endif
 	if (p == MAP_FAILED)
 		sudo_fatal("mmap");
@@ -152,8 +172,7 @@ main(int argc, char *argv[])
 		sudo_fatal("mprotect");
 	p += pg;
 
-	i = MAX_TEMPLATE_LEN + 1;
-	while (i-- > 0) {
+	for (i = MAX_TEMPLATE_LEN; i != 0; i--) {
 		/* try first at the start of a page, no prefix */
 		try_mkdtemp(p, "", i);
 		/* now at the end of the page, no prefix */
