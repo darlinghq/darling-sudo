@@ -2,7 +2,7 @@
 
 ## Upstream URL
 
-https://github.com/apple-oss-distributions/sudo/tree/sudo-94.141.1
+https://github.com/apple-oss-distributions/sudo/tree/sudo-114.100.11
 
 ## Updating Source
 
