@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: ISC
  *
- * Copyright (c) 2000-2005, 2007-2019
+ * Copyright (c) 2000-2005, 2007-2023
  *	Todd C. Miller <Todd.Miller@sudo.ws>
  *
  * Permission to use, copy, modify, and distribute this software for any
@@ -48,7 +48,7 @@
 #include <limits.h>
 #include <pwd.h>
 
-#include "sudoers.h"
+#include <sudoers.h>
 
 /*
  * Flags used in rebuild_env()
@@ -224,8 +224,23 @@ static const char *initial_keepenv_table[] = {
     "PS2",
     "XAUTHORITY",
     "XAUTHORIZATION",
+    "XDG_CURRENT_DESKTOP",
     NULL
 };
+
+/*
+ * Free our copy (or copies) of the environment.
+ * This function is only safe to call after the command has executed.
+ */
+void
+env_free(void)
+{
+    sudoers_gc_remove(GC_PTR, env.envp);
+    free(env.envp);
+    sudoers_gc_remove(GC_PTR, env.old_envp);
+    free(env.old_envp);
+    memset(&env, 0, sizeof(env));
+}
 
 /*
  * Initialize env based on envp.
@@ -239,9 +254,13 @@ env_init(char * const envp[])
 
     if (envp == NULL) {
 	/* Free the old envp we allocated, if any. */
+	sudoers_gc_remove(GC_PTR, env.old_envp);
 	free(env.old_envp);
 
-	/* Reset to initial state but keep a pointer to what we allocated. */
+	/*
+	 * Reset to initial state but keep a pointer to what we allocated
+	 * since it will be passed to execve(2).
+	 */
 	env.old_envp = env.envp;
 	env.envp = NULL;
 	env.env_size = 0;
@@ -261,6 +280,7 @@ env_init(char * const envp[])
 	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 	    debug_return_bool(false);
 	}
+	sudoers_gc_add(GC_PTR, env.envp);
 #ifdef ENV_DEBUG
 	memset(env.envp, 0, env.env_size * sizeof(char *));
 #endif
@@ -268,6 +288,7 @@ env_init(char * const envp[])
 	env.envp[len] = NULL;
 
 	/* Free the old envp we allocated, if any. */
+	sudoers_gc_remove(GC_PTR, env.old_envp);
 	free(env.old_envp);
 	env.old_envp = NULL;
     }
@@ -307,12 +328,25 @@ env_swap_old(void)
  * Will only overwrite an existing variable if overwrite is set.
  * Does not include warnings or debugging to avoid recursive calls.
  */
-static int
+int
 sudo_putenv_nodebug(char *str, bool dupcheck, bool overwrite)
 {
     char **ep;
-    size_t len;
+    const char *equal;
     bool found = false;
+
+    /* Some putenv(3) implementations check for NULL. */
+    if (str == NULL) {
+	errno = EINVAL;
+	return -1;
+    }
+
+    /* The string must contain a '=' char but not start with one. */
+    equal = strchr(str, '=');
+    if (equal == NULL || equal == str) {
+	errno = EINVAL;
+	return -1;
+    }
 
     /* Make sure there is room for the new entry plus a NULL. */
     if (env.env_size > 2 && env.env_len > env.env_size - 2) {
@@ -332,9 +366,13 @@ sudo_putenv_nodebug(char *str, bool dupcheck, bool overwrite)
 	    errno = EOVERFLOW;
 	    return -1;
 	}
+	sudoers_gc_remove(GC_PTR, env.envp);
 	nenvp = reallocarray(env.envp, nsize, sizeof(char *));
-	if (nenvp == NULL)
+	if (nenvp == NULL) {
+	    sudoers_gc_add(GC_PTR, env.envp);
 	    return -1;
+	}
+	sudoers_gc_add(GC_PTR, nenvp);
 	env.envp = nenvp;
 	env.env_size = nsize;
 #ifdef ENV_DEBUG
@@ -351,7 +389,7 @@ sudo_putenv_nodebug(char *str, bool dupcheck, bool overwrite)
 #endif
 
     if (dupcheck) {
-	len = (strchr(str, '=') - str) + 1;
+	size_t len = (size_t)(equal - str) + 1;
 	for (ep = env.envp; *ep != NULL; ep++) {
 	    if (strncmp(str, *ep, len) == 0) {
 		if (overwrite)
@@ -370,7 +408,7 @@ sudo_putenv_nodebug(char *str, bool dupcheck, bool overwrite)
 		    ep--;
 		}
 	    }
-	    env.env_len = ep - env.envp;
+	    env.env_len = (size_t)(ep - env.envp);
 	}
     }
 
@@ -456,59 +494,10 @@ sudo_setenv(const char *var, const char *val, int overwrite)
 }
 
 /*
- * Similar to setenv(3) but operates on a private copy of the environment.
- * Does not include warnings or debugging to avoid recursive calls.
- */
-static int
-sudo_setenv_nodebug(const char *var, const char *val, int overwrite)
-{
-    char *ep, *estring = NULL;
-    const char *cp;
-    size_t esize;
-    int ret = -1;
-
-    if (var == NULL || *var == '\0') {
-	errno = EINVAL;
-	goto done;
-    }
-
-    /*
-     * POSIX says a var name with '=' is an error but BSD
-     * just ignores the '=' and anything after it.
-     */
-    for (cp = var; *cp && *cp != '='; cp++)
-	continue;
-    esize = (size_t)(cp - var) + 2;
-    if (val) {
-	esize += strlen(val);	/* glibc treats a NULL val as "" */
-    }
-
-    /* Allocate and fill in estring. */
-    if ((estring = ep = malloc(esize)) == NULL)
-	goto done;
-    for (cp = var; *cp && *cp != '='; cp++)
-	*ep++ = *cp;
-    *ep++ = '=';
-    if (val) {
-	for (cp = val; *cp; cp++)
-	    *ep++ = *cp;
-    }
-    *ep = '\0';
-
-    ret = sudo_putenv_nodebug(estring, true, overwrite);
-done:
-    if (ret == -1)
-	free(estring);
-    else
-	sudoers_gc_add(GC_PTR, estring);
-    return ret;
-}
-
-/*
  * Similar to unsetenv(3) but operates on a private copy of the environment.
  * Does not include warnings or debugging to avoid recursive calls.
  */
-static int
+int
 sudo_unsetenv_nodebug(const char *var)
 {
     char **ep = env.envp;
@@ -555,7 +544,7 @@ sudo_unsetenv(const char *name)
  * Similar to getenv(3) but operates on a private copy of the environment.
  * Does not include warnings or debugging to avoid recursive calls.
  */
-static char *
+char *
 sudo_getenv_nodebug(const char *name)
 {
     char **ep, *val = NULL;
@@ -720,7 +709,7 @@ matches_env_check(const char *var, bool *full_match)
 	} else {
 	    const char *val = strchr(var, '=');
 	    if (val != NULL)
-		keepit = !strpbrk(++val, "/%");
+		keepit = !strpbrk(val + 1, "/%");
 	}
     }
     debug_return_int(keepit);
@@ -731,13 +720,14 @@ matches_env_check(const char *var, bool *full_match)
  * Returns true if the variable is allowed else false.
  */
 static bool
-matches_env_keep(const char *var, bool *full_match)
+matches_env_keep(const struct sudoers_context *ctx, const char *var,
+    bool *full_match)
 {
     bool keepit = false;
     debug_decl(matches_env_keep, SUDOERS_DEBUG_ENV);
 
     /* Preserve SHELL variable for "sudo -s". */
-    if (ISSET(sudo_mode, MODE_SHELL) && strncmp(var, "SHELL=", 6) == 0) {
+    if (ISSET(ctx->mode, MODE_SHELL) && strncmp(var, "SHELL=", 6) == 0) {
 	keepit = true;
     } else if (matches_env_list(var, &def_env_keep, full_match)) {
 	keepit = true;
@@ -770,7 +760,7 @@ env_should_delete(const char *var)
  * Returns true if the variable is allowed else false.
  */
 static bool
-env_should_keep(const char *var)
+env_should_keep(const struct sudoers_context *ctx, const char *var)
 {
     int keepit;
     bool full_match = false;
@@ -779,7 +769,7 @@ env_should_keep(const char *var)
 
     keepit = matches_env_check(var, &full_match);
     if (keepit == -1)
-	keepit = matches_env_keep(var, &full_match);
+	keepit = matches_env_keep(ctx, var, &full_match);
 
     /* Skip bash functions unless we matched on the value as well as name. */
     if (keepit && !full_match) {
@@ -801,7 +791,7 @@ env_should_keep(const char *var)
  * Returns true on success or false on failure.
  */
 bool
-env_merge(char * const envp[])
+env_merge(const struct sudoers_context *ctx, char * const envp[])
 {
     char * const *ep;
     bool ret = true;
@@ -809,7 +799,7 @@ env_merge(char * const envp[])
 
     for (ep = envp; *ep != NULL; ep++) {
 	/* XXX - avoid checking value here, should only check name */
-	bool overwrite = def_env_reset ? !env_should_keep(*ep) : env_should_delete(*ep);
+	bool overwrite = def_env_reset ? !env_should_keep(ctx, *ep) : env_should_delete(*ep);
 	if (sudo_putenv(*ep, true, overwrite) == -1) {
 	    /* XXX cannot undo on failure */
 	    ret = false;
@@ -860,13 +850,13 @@ env_update_didvar(const char *ep, unsigned int *didvar)
 }
 
 #define CHECK_PUTENV(a, b, c)	do {					       \
-    if (sudo_putenv((a), (b), (c)) == -1) {				       \
+    if (sudo_putenv((char *)(a), (b), (c)) == -1) {			       \
 	goto bad;							       \
     }									       \
 } while (0)
 
 #define CHECK_SETENV2(a, b, c, d)	do {				       \
-    if (sudo_setenv2((a), (b), (c), (d)) == -1) {			       \
+    if (sudo_setenv2((char *)(a), (b), (c), (d)) == -1) {		       \
 	goto bad;							       \
     }									       \
 } while (0)
@@ -878,12 +868,13 @@ env_update_didvar(const char *ep, unsigned int *didvar)
  * Returns true on success or false on failure.
  */
 bool
-rebuild_env(void)
+rebuild_env(const struct sudoers_context *ctx)
 {
     char **ep, *cp, *ps1;
-    char idbuf[MAX_UID_T_LEN + 1];
+    char idbuf[STRLEN_MAX_UNSIGNED(uid_t) + 1];
     unsigned int didvar;
     bool reset_home = false;
+    int len;
     debug_decl(rebuild_env, SUDOERS_DEBUG_ENV);
 
     /*
@@ -893,6 +884,7 @@ rebuild_env(void)
     didvar = 0;
     env.env_len = 0;
     env.env_size = 128;
+    sudoers_gc_remove(GC_PTR, env.old_envp);
     free(env.old_envp);
     env.old_envp = env.envp;
     env.envp = reallocarray(NULL, env.env_size, sizeof(char *));
@@ -902,6 +894,7 @@ rebuild_env(void)
 	env.env_size = 0;
 	goto bad;
     }
+    sudoers_gc_add(GC_PTR, env.envp);
 #ifdef ENV_DEBUG
     memset(env.envp, 0, env.env_size * sizeof(char *));
 #else
@@ -909,35 +902,35 @@ rebuild_env(void)
 #endif
 
     /* Reset HOME based on target user if configured to. */
-    if (ISSET(sudo_mode, MODE_RUN)) {
+    if (ISSET(ctx->mode, MODE_RUN)) {
 	if (def_always_set_home ||
-	    ISSET(sudo_mode, MODE_RESET_HOME | MODE_LOGIN_SHELL) || 
-	    (ISSET(sudo_mode, MODE_SHELL) && def_set_home))
+	    ISSET(ctx->mode, MODE_RESET_HOME | MODE_LOGIN_SHELL) || 
+	    (ISSET(ctx->mode, MODE_SHELL) && def_set_home))
 	    reset_home = true;
     }
 
-    if (def_env_reset || ISSET(sudo_mode, MODE_LOGIN_SHELL)) {
+    if (def_env_reset || ISSET(ctx->mode, MODE_LOGIN_SHELL)) {
 	/*
 	 * If starting with a fresh environment, initialize it based on
 	 * /etc/environment or login.conf.  For "sudo -i" we want those
 	 * variables to override the invoking user's environment, so we
 	 * defer reading them until later.
 	 */
-	if (!ISSET(sudo_mode, MODE_LOGIN_SHELL)) {
+	if (!ISSET(ctx->mode, MODE_LOGIN_SHELL)) {
 #ifdef HAVE_LOGIN_CAP_H
 	    /* Insert login class environment variables. */
-	    if (login_class) {
-		login_cap_t *lc = login_getclass(login_class);
+	    if (ctx->runas.class) {
+		login_cap_t *lc = login_getclass(ctx->runas.class);
 		if (lc != NULL) {
-		    setusercontext(lc, runas_pw, runas_pw->pw_uid,
-			LOGIN_SETPATH|LOGIN_SETENV);
+		    setusercontext(lc, ctx->runas.pw,
+			ctx->runas.pw->pw_uid, LOGIN_SETPATH|LOGIN_SETENV);
 		    login_close(lc);
 		}
 	    }
 #endif /* HAVE_LOGIN_CAP_H */
-#if defined(_AIX) || (defined(__linux__) && !defined(HAVE_PAM))
+#ifdef _PATH_ENVIRONMENT
 	    /* Insert system-wide environment variables. */
-	    if (!read_env_file(_PATH_ENVIRONMENT, true, false))
+	    if (!read_env_file(ctx, _PATH_ENVIRONMENT, true, false))
 		sudo_warn("%s", _PATH_ENVIRONMENT);
 #endif
 	    for (ep = env.envp; *ep; ep++)
@@ -945,25 +938,27 @@ rebuild_env(void)
 	}
 
 	/* Pull in vars we want to keep from the old environment. */
-	for (ep = env.old_envp; *ep; ep++) {
-	    bool keepit;
+	if (env.old_envp != NULL) {
+	    for (ep = env.old_envp; *ep; ep++) {
+		bool keepit;
 
-	    /*
-	     * Look up the variable in the env_check and env_keep lists.
-	     */
-	    keepit = env_should_keep(*ep);
+		/*
+		 * Look up the variable in the env_check and env_keep lists.
+		 */
+		keepit = env_should_keep(ctx, *ep);
 
-	    /*
-	     * Do SUDO_PS1 -> PS1 conversion.
-	     * This must happen *after* env_should_keep() is called.
-	     */
-	    if (strncmp(*ep, "SUDO_PS1=", 9) == 0)
-		ps1 = *ep + 5;
+		/*
+		 * Do SUDO_PS1 -> PS1 conversion.
+		 * This must happen *after* env_should_keep() is called.
+		 */
+		if (strncmp(*ep, "SUDO_PS1=", 9) == 0)
+		    ps1 = *ep + 5;
 
-	    if (keepit) {
-		/* Preserve variable. */
-		CHECK_PUTENV(*ep, true, false);
-		env_update_didvar(*ep, &didvar);
+		if (keepit) {
+		    /* Preserve variable. */
+		    CHECK_PUTENV(*ep, true, false);
+		    env_update_didvar(*ep, &didvar);
+		}
 	    }
 	}
 	didvar |= didvar << 16;		/* convert DID_* to KEPT_* */
@@ -973,28 +968,28 @@ rebuild_env(void)
 	 * otherwise they may be from the user's environment (depends
 	 * on sudoers options).
 	 */
-	if (ISSET(sudo_mode, MODE_LOGIN_SHELL)) {
-	    CHECK_SETENV2("SHELL", runas_pw->pw_shell,
+	if (ISSET(ctx->mode, MODE_LOGIN_SHELL)) {
+	    CHECK_SETENV2("SHELL", ctx->runas.pw->pw_shell,
 		ISSET(didvar, DID_SHELL), true);
 #ifdef _AIX
-	    CHECK_SETENV2("LOGIN", runas_pw->pw_name,
+	    CHECK_SETENV2("LOGIN", ctx->runas.pw->pw_name,
 		ISSET(didvar, DID_LOGIN), true);
 #endif
-	    CHECK_SETENV2("LOGNAME", runas_pw->pw_name,
+	    CHECK_SETENV2("LOGNAME", ctx->runas.pw->pw_name,
 		ISSET(didvar, DID_LOGNAME), true);
-	    CHECK_SETENV2("USER", runas_pw->pw_name,
+	    CHECK_SETENV2("USER", ctx->runas.pw->pw_name,
 		ISSET(didvar, DID_USER), true);
 	} else {
 	    /* We will set LOGNAME later in the def_set_logname case. */
 	    if (!def_set_logname) {
 #ifdef _AIX
 		if (!ISSET(didvar, DID_LOGIN))
-		    CHECK_SETENV2("LOGIN", user_name, false, true);
+		    CHECK_SETENV2("LOGIN", ctx->user.name, false, true);
 #endif
 		if (!ISSET(didvar, DID_LOGNAME))
-		    CHECK_SETENV2("LOGNAME", user_name, false, true);
+		    CHECK_SETENV2("LOGNAME", ctx->user.name, false, true);
 		if (!ISSET(didvar, DID_USER))
-		    CHECK_SETENV2("USER", user_name, false, true);
+		    CHECK_SETENV2("USER", ctx->user.name, false, true);
 	    }
 	}
 
@@ -1006,14 +1001,16 @@ rebuild_env(void)
 	 * Set MAIL to target user in -i mode or if MAIL is not preserved
 	 * from user's environment.
 	 */
-	if (ISSET(sudo_mode, MODE_LOGIN_SHELL) || !ISSET(didvar, KEPT_MAIL)) {
+	if (ISSET(ctx->mode, MODE_LOGIN_SHELL) || !ISSET(didvar, KEPT_MAIL)) {
 	    if (_PATH_MAILDIR[sizeof(_PATH_MAILDIR) - 2] == '/') {
-		if (asprintf(&cp, "MAIL=%s%s", _PATH_MAILDIR, runas_pw->pw_name) == -1)
-		    goto bad;
+		len = asprintf(&cp, "MAIL=%s%s", _PATH_MAILDIR,
+		    ctx->runas.pw->pw_name);
 	    } else {
-		if (asprintf(&cp, "MAIL=%s/%s", _PATH_MAILDIR, runas_pw->pw_name) == -1)
-		    goto bad;
+		len = asprintf(&cp, "MAIL=%s/%s", _PATH_MAILDIR,
+		    ctx->runas.pw->pw_name);
 	    }
+	    if (len == -1)
+		    goto bad;
 	    if (sudo_putenv(cp, ISSET(didvar, DID_MAIL), true) == -1) {
 		free(cp);
 		goto bad;
@@ -1025,23 +1022,25 @@ rebuild_env(void)
 	 * Copy environ entries as long as they don't match env_delete or
 	 * env_check.
 	 */
-	for (ep = env.old_envp; *ep; ep++) {
-	    /* Add variable unless it matches a black list. */
-	    if (!env_should_delete(*ep)) {
-		if (strncmp(*ep, "SUDO_PS1=", 9) == 0)
-		    ps1 = *ep + 5;
-		else if (strncmp(*ep, "SHELL=", 6) == 0)
-		    SET(didvar, DID_SHELL);
-		else if (strncmp(*ep, "PATH=", 5) == 0)
-		    SET(didvar, DID_PATH);
-		else if (strncmp(*ep, "TERM=", 5) == 0)
-		    SET(didvar, DID_TERM);
-		CHECK_PUTENV(*ep, true, false);
+	if (env.old_envp != NULL) {
+	    for (ep = env.old_envp; *ep; ep++) {
+		/* Add variable unless it matches a blocklist. */
+		if (!env_should_delete(*ep)) {
+		    if (strncmp(*ep, "SUDO_PS1=", 9) == 0)
+			ps1 = *ep + 5;
+		    else if (strncmp(*ep, "SHELL=", 6) == 0)
+			SET(didvar, DID_SHELL);
+		    else if (strncmp(*ep, "PATH=", 5) == 0)
+			SET(didvar, DID_PATH);
+		    else if (strncmp(*ep, "TERM=", 5) == 0)
+			SET(didvar, DID_TERM);
+		    CHECK_PUTENV(*ep, true, false);
+		}
 	    }
 	}
     }
     /* Replace the PATH envariable with a secure one? */
-    if (def_secure_path && !user_is_exempt()) {
+    if (def_secure_path && !user_is_exempt(ctx)) {
 	CHECK_SETENV2("PATH", def_secure_path, true, true);
 	SET(didvar, DID_PATH);
     }
@@ -1051,14 +1050,14 @@ rebuild_env(void)
      * disabled.  We skip this if we are running a login shell (because
      * they have already been set).
      */
-    if (def_set_logname && !ISSET(sudo_mode, MODE_LOGIN_SHELL)) {
+    if (def_set_logname && !ISSET(ctx->mode, MODE_LOGIN_SHELL)) {
 	if ((didvar & KEPT_USER_VARIABLES) == 0) {
 	    /* Nothing preserved, set them all. */
 #ifdef _AIX
-	    CHECK_SETENV2("LOGIN", runas_pw->pw_name, true, true);
+	    CHECK_SETENV2("LOGIN", ctx->runas.pw->pw_name, true, true);
 #endif
-	    CHECK_SETENV2("LOGNAME", runas_pw->pw_name, true, true);
-	    CHECK_SETENV2("USER", runas_pw->pw_name, true, true);
+	    CHECK_SETENV2("LOGNAME", ctx->runas.pw->pw_name, true, true);
+	    CHECK_SETENV2("USER", ctx->runas.pw->pw_name, true, true);
 	} else if ((didvar & KEPT_USER_VARIABLES) != KEPT_USER_VARIABLES) {
 	    /*
 	     * Preserved some of LOGIN, LOGNAME, USER but not all.
@@ -1090,11 +1089,11 @@ rebuild_env(void)
 
     /* Set $HOME to target user if not preserving user's value. */
     if (reset_home)
-	CHECK_SETENV2("HOME", runas_pw->pw_dir, true, true);
+	CHECK_SETENV2("HOME", ctx->runas.pw->pw_dir, true, true);
 
     /* Provide default values for $SHELL, $TERM and $PATH if not set. */
     if (!ISSET(didvar, DID_SHELL))
-	CHECK_SETENV2("SHELL", runas_pw->pw_shell, false, false);
+	CHECK_SETENV2("SHELL", ctx->runas.pw->pw_shell, false, false);
     if (!ISSET(didvar, DID_TERM))
 	CHECK_PUTENV("TERM=unknown", false, false);
     if (!ISSET(didvar, DID_PATH))
@@ -1105,13 +1104,15 @@ rebuild_env(void)
 	CHECK_PUTENV(ps1, true, true);
 
     /* Add the SUDO_COMMAND envariable (cmnd + args). */
-    if (user_args) {
+    if (ctx->user.cmnd_args) {
 	/*
-	 * We limit user_args to 4096 bytes to avoid an execve() failure
-	 * for very long argument vectors.  The command's environment also
-	 * counts against the ARG_MAX limit.
+	 * We limit ctx->user.cmnd_args to 4096 bytes to avoid an execve(2)
+	 * failure for very long argument vectors.  The command's environment
+	 * also counts against the ARG_MAX limit.
 	 */
-	if (asprintf(&cp, "SUDO_COMMAND=%s %.*s", user_cmnd, 4096, user_args) == -1)
+	len = asprintf(&cp, "SUDO_COMMAND=%s %.*s", ctx->user.cmnd, 4096,
+	    ctx->user.cmnd_args);
+	if (len == -1)
 	    goto bad;
 	if (sudo_putenv(cp, true, true) == -1) {
 	    free(cp);
@@ -1119,15 +1120,18 @@ rebuild_env(void)
 	}
 	sudoers_gc_add(GC_PTR, cp);
     } else {
-	CHECK_SETENV2("SUDO_COMMAND", user_cmnd, true, true);
+	CHECK_SETENV2("SUDO_COMMAND", ctx->user.cmnd, true, true);
     }
 
-    /* Add the SUDO_USER, SUDO_UID, SUDO_GID environment variables. */
-    CHECK_SETENV2("SUDO_USER", user_name, true, true);
-    (void)snprintf(idbuf, sizeof(idbuf), "%u", (unsigned int) user_uid);
+    /* Add the SUDO_{USER,UID,GID,HOME,TTY} environment variables. */
+    CHECK_SETENV2("SUDO_USER", ctx->user.name, true, true);
+    (void)snprintf(idbuf, sizeof(idbuf), "%u", (unsigned int) ctx->user.uid);
     CHECK_SETENV2("SUDO_UID", idbuf, true, true);
-    (void)snprintf(idbuf, sizeof(idbuf), "%u", (unsigned int) user_gid);
+    (void)snprintf(idbuf, sizeof(idbuf), "%u", (unsigned int) ctx->user.gid);
     CHECK_SETENV2("SUDO_GID", idbuf, true, true);
+    CHECK_SETENV2("SUDO_HOME", ctx->user.pw->pw_dir, true, true);
+    if (ctx->user.ttypath != NULL)
+	CHECK_SETENV2("SUDO_TTY", ctx->user.ttypath, true, true);
 
     debug_return_bool(true);
 
@@ -1168,10 +1172,11 @@ insert_env_vars(char * const envp[])
  * Returns true if allowed, else false.
  */
 bool
-validate_env_vars(char * const env_vars[])
+validate_env_vars(const struct sudoers_context *ctx, char * const env_vars[])
 {
     char * const *ep;
-    char *eq, errbuf[4096];
+    char errbuf[4096];
+    char *errpos = errbuf;
     bool okvar, ret = true;
     debug_decl(validate_env_vars, SUDOERS_DEBUG_ENV);
 
@@ -1179,33 +1184,38 @@ validate_env_vars(char * const env_vars[])
 	debug_return_bool(true);	/* nothing to do */
 
     /* Add user-specified environment variables. */
-    errbuf[0] = '\0';
     for (ep = env_vars; *ep != NULL; ep++) {
-	if (def_secure_path && !user_is_exempt() &&
+	char *eq = strchr(*ep, '=');
+	if (eq == NULL || eq == *ep) {
+	    /* Must be in the form var=val. */
+	    okvar = false;
+	} else if (def_secure_path && !user_is_exempt(ctx) &&
 	    strncmp(*ep, "PATH=", 5) == 0) {
 	    okvar = false;
 	} else if (def_env_reset) {
-	    okvar = env_should_keep(*ep);
+	    okvar = env_should_keep(ctx, *ep);
 	} else {
 	    okvar = !env_should_delete(*ep);
 	}
 	if (okvar == false) {
-	    /* Not allowed, add to error string, allocating as needed. */
-	    if ((eq = strchr(*ep, '=')) != NULL)
-		*eq = '\0';
-	    if (errbuf[0] != '\0')
-		(void)strlcat(errbuf, ", ", sizeof(errbuf));
-	    if (strlcat(errbuf, *ep, sizeof(errbuf)) >= sizeof(errbuf)) {
-		errbuf[sizeof(errbuf) - 4] = '\0';
-		(void)strlcat(errbuf, "...", sizeof(errbuf));
+	    /* Not allowed, append to error buffer if space remains. */
+	    if (errpos < &errbuf[sizeof(errbuf)]) {
+		const size_t varlen = strcspn(*ep, "=");
+		const size_t errsize = sizeof(errbuf) - (size_t)(errpos - errbuf);
+		int len = snprintf(errpos, errsize, "%s%.*s",
+		    errpos != errbuf ? ", " : "", (int)varlen, *ep);
+		if (len >= ssizeof(errbuf) - (errpos - errbuf)) {
+		    memcpy(&errbuf[sizeof(errbuf) - 4], "...", 4);
+		    errpos = &errbuf[sizeof(errbuf)];
+		} else {
+		    errpos += len;
+		}
 	    }
-	    if (eq != NULL)
-		*eq = '=';
 	}
     }
-    if (errbuf[0] != '\0') {
+    if (errpos != errbuf) {
 	/* XXX - audit? */
-	log_warningx(0,
+	log_warningx(ctx, 0,
 	    N_("sorry, you are not allowed to set the following environment variables: %s"), errbuf);
 	ret = false;
     }
@@ -1295,7 +1305,7 @@ env_file_next_local(void *cookie, int *errnum)
 	val_len = strlen(++val);
 
 	/* Strip leading and trailing single/double quotes */
-	if ((val[0] == '\'' || val[0] == '\"') && val[0] == val[val_len - 1]) {
+	if ((val[0] == '\'' || val[0] == '\"') && val_len > 1 && val[0] == val[val_len - 1]) {
 	    val[val_len - 1] = '\0';
 	    val++;
 	    val_len -= 2;
@@ -1339,7 +1349,8 @@ register_env_file(void * (*ef_open)(const char *), void (*ef_close)(void *),
 }
 
 bool
-read_env_file(const char *path, bool overwrite, bool restricted)
+read_env_file(const struct sudoers_context *ctx, const char *path,
+    bool overwrite, bool restricted)
 {
     struct sudoers_env_file *ef;
     bool ret = true;
@@ -1374,7 +1385,7 @@ read_env_file(const char *path, bool overwrite, bool restricted)
 	 * when env_reset is set or env_delete when it is not.
 	 */
 	if (restricted) {
-	    if (def_env_reset ? !env_should_keep(envstr) : env_should_delete(envstr)) {
+	    if (def_env_reset ? !env_should_keep(ctx, envstr) : env_should_delete(envstr)) {
 		free(envstr);
 		continue;
 	    }
@@ -1433,74 +1444,4 @@ init_envtables(void)
 	SLIST_INSERT_HEAD(&def_env_keep, cur, entries);
     }
     debug_return_bool(true);
-}
-
-int
-sudoers_hook_getenv(const char *name, char **value, void *closure)
-{
-    static bool in_progress = false; /* avoid recursion */
-
-    if (in_progress || env.envp == NULL)
-	return SUDO_HOOK_RET_NEXT;
-
-    in_progress = true;
-
-    /* Hack to make GNU gettext() find the sudoers locale when needed. */
-    if (*name == 'L' && sudoers_getlocale() == SUDOERS_LOCALE_SUDOERS) {
-	if (strcmp(name, "LANGUAGE") == 0 || strcmp(name, "LANG") == 0) {
-	    *value = NULL;
-	    goto done;
-	}
-	if (strcmp(name, "LC_ALL") == 0 || strcmp(name, "LC_MESSAGES") == 0) {
-	    *value = def_sudoers_locale;
-	    goto done;
-	}
-    }
-
-    *value = sudo_getenv_nodebug(name);
-done:
-    in_progress = false;
-    return SUDO_HOOK_RET_STOP;
-}
-
-int
-sudoers_hook_putenv(char *string, void *closure)
-{
-    static bool in_progress = false; /* avoid recursion */
-
-    if (in_progress || env.envp == NULL)
-	return SUDO_HOOK_RET_NEXT;
-
-    in_progress = true;
-    sudo_putenv_nodebug(string, true, true);
-    in_progress = false;
-    return SUDO_HOOK_RET_STOP;
-}
-
-int
-sudoers_hook_setenv(const char *name, const char *value, int overwrite, void *closure)
-{
-    static bool in_progress = false; /* avoid recursion */
-
-    if (in_progress || env.envp == NULL)
-	return SUDO_HOOK_RET_NEXT;
-
-    in_progress = true;
-    sudo_setenv_nodebug(name, value, overwrite);
-    in_progress = false;
-    return SUDO_HOOK_RET_STOP;
-}
-
-int
-sudoers_hook_unsetenv(const char *name, void *closure)
-{
-    static bool in_progress = false; /* avoid recursion */
-
-    if (in_progress || env.envp == NULL)
-	return SUDO_HOOK_RET_NEXT;
-
-    in_progress = true;
-    sudo_unsetenv_nodebug(name);
-    in_progress = false;
-    return SUDO_HOOK_RET_STOP;
 }

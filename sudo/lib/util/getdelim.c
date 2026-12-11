@@ -30,10 +30,11 @@
 #include <string.h>
 #include <limits.h>
 
-#include "sudo_compat.h"
+#include <sudo_compat.h>
 
 ssize_t
-sudo_getdelim(char **buf, size_t *bufsize, int delim, FILE *fp)
+sudo_getdelim(char ** restrict buf, size_t * restrict bufsize, int delim,
+    FILE * restrict fp)
 {
     char *cp, *ep;
     int ch;
@@ -50,12 +51,13 @@ sudo_getdelim(char **buf, size_t *bufsize, int delim, FILE *fp)
 
     do {
 	if (cp + 1 >= ep) {
-	    char *tmp = reallocarray(*buf, *bufsize, 2);
-	    if (tmp == NULL)
+	    char *newbuf = reallocarray(*buf, *bufsize, 2);
+	    if (newbuf == NULL)
 		goto bad;
-	    cp = tmp + (cp - *buf);
-	    *buf = tmp;
 	    *bufsize *= 2;
+	    cp = newbuf + (cp - *buf);
+	    ep = newbuf + *bufsize;
+	    *buf = newbuf;
 	}
 	if ((ch = getc(fp)) == EOF) {
 	    if (feof(fp))

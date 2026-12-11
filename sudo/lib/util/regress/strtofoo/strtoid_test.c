@@ -21,10 +21,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <unistd.h>
 
-#include "sudo_compat.h"
-#include "sudo_util.h"
-#include "sudo_fatal.h"
+#include <sudo_compat.h>
+#include <sudo_util.h>
+#include <sudo_fatal.h>
 
 sudo_dso_public int main(int argc, char *argv[]);
 
@@ -42,7 +43,7 @@ static struct strtoidx_data {
     { "4294967295", 0, NULL, NULL, EINVAL },
     { "4294967296", 0, NULL, NULL, ERANGE },
     { "-2147483649", 0, NULL, NULL, ERANGE },
-    { "-2", -2, NULL, NULL, 0 },
+    { "-2", (id_t)-2, NULL, NULL, 0 },
 #if SIZEOF_ID_T != SIZEOF_LONG_LONG
     { "-2", (id_t)4294967294U, NULL, NULL, 0 },
 #endif
@@ -56,14 +57,26 @@ static struct strtoidx_data {
 int
 main(int argc, char *argv[])
 {
+    int ch, errors = 0, ntests = 0;
     struct strtoidx_data *d;
     const char *errstr;
     char *ep;
-    int errors = 0;
-    int ntests = 0;
     id_t value;
 
     initprogname(argc > 0 ? argv[0] : "strtoid_test");
+
+    while ((ch = getopt(argc, argv, "v")) != -1) {
+	switch (ch) {
+	case 'v':
+	    /* ignore */
+	    break;
+	default:
+	    fprintf(stderr, "usage: %s [-v]\n", getprogname());
+	    return EXIT_FAILURE;
+	}
+    }
+    argc -= optind;
+    argv += optind;
 
     for (d = strtoidx_data; d->idstr != NULL; d++) {
 	ntests++;

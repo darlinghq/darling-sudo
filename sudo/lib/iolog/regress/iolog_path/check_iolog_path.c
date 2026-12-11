@@ -27,10 +27,10 @@
 
 #define SUDO_ERROR_WRAP 0
 
-#include "sudo_compat.h"
-#include "sudo_util.h"
-#include "sudo_fatal.h"
-#include "sudo_iolog.h"
+#include <sudo_compat.h>
+#include <sudo_util.h>
+#include <sudo_fatal.h>
+#include <sudo_iolog.h>
 
 static struct iolog_escape_data {
     char sessid[7];
@@ -44,7 +44,7 @@ static struct iolog_escape_data {
 
 sudo_dso_public int main(int argc, char *argv[]);
 
-static void
+sudo_noreturn static void
 usage(void)
 {
     fprintf(stderr, "usage: %s datafile\n", getprogname());
@@ -64,7 +64,7 @@ reset_escape_data(struct iolog_escape_data *data)
 }
 
 static size_t
-fill_seq(char *str, size_t strsize, void *unused)
+fill_seq(char *restrict str, size_t strsize, void *restrict unused)
 {
     int len;
 
@@ -74,41 +74,41 @@ fill_seq(char *str, size_t strsize, void *unused)
 	escape_data.sessid[4], escape_data.sessid[5]);
     if (len < 0)
 	return strsize; /* handle non-standard snprintf() */
-    return len;
+    return (size_t)len;
 }
 
 static size_t
-fill_user(char *str, size_t strsize, void *unused)
+fill_user(char *restrict str, size_t strsize, void * restrict unused)
 {
     return strlcpy(str, escape_data.user, strsize);
 }
 
 static size_t
-fill_group(char *str, size_t strsize, void *unused)
+fill_group(char *restrict str, size_t strsize, void * restrict unused)
 {
     return strlcpy(str, escape_data.group, strsize);
 }
 
 static size_t
-fill_runas_user(char *str, size_t strsize, void *unused)
+fill_runas_user(char * restrict str, size_t strsize, void * restrict unused)
 {
     return strlcpy(str, escape_data.runas_user, strsize);
 }
 
 static size_t
-fill_runas_group(char *str, size_t strsize, void *unused)
+fill_runas_group(char * restrict str, size_t strsize, void *restrict unused)
 {
     return strlcpy(str, escape_data.runas_group, strsize);
 }
 
 static size_t
-fill_hostname(char *str, size_t strsize, void *unused)
+fill_hostname(char *restrict str, size_t strsize, void * restrict unused)
 {
     return strlcpy(str, escape_data.host, strsize);
 }
 
 static size_t
-fill_command(char *str, size_t strsize, void *unused)
+fill_command(char * restrict str, size_t strsize, void * restrict unused)
 {
     return strlcpy(str, escape_data.command, strsize);
 }
@@ -128,22 +128,30 @@ static struct iolog_path_escape path_escapes[] = {
 static int
 do_check(char *dir_in, char *file_in, char *tdir_out, char *tfile_out)
 {
-    char dir[PATH_MAX], dir_out[PATH_MAX];
-    char file[PATH_MAX], file_out[PATH_MAX];
-    struct tm *timeptr;
-    time_t now;
+    char dir[PATH_MAX], dir_out[PATH_MAX] = "";
+    char file[PATH_MAX], file_out[PATH_MAX] = "";
     int error = 0;
+    struct tm tm;
+    time_t now;
+    size_t len;
 
     /*
      * Expand any strftime(3) escapes
-     * XXX - want to pass timeptr to expand_iolog_path
+     * XXX - want to pass tm to expand_iolog_path
      */
     time(&now);
-    timeptr = localtime(&now);
-    if (timeptr == NULL)
-	sudo_fatalx("localtime returned NULL");
-    strftime(dir_out, sizeof(dir_out), tdir_out, timeptr);
-    strftime(file_out, sizeof(file_out), tfile_out, timeptr);
+    if (localtime_r(&now, &tm) == NULL)
+	sudo_fatal("localtime_r");
+    if (tdir_out[0] != '\0') {
+	len = strftime(dir_out, sizeof(dir_out), tdir_out, &tm);
+	if (len == 0 || dir_out[sizeof(dir_out) - 1] != '\0')
+	    sudo_fatalx("dir_out: strftime overflow");
+    }
+    if (tfile_out[0] != '\0') {
+	len = strftime(file_out, sizeof(file_out), tfile_out, &tm);
+	if (len == 0 || file_out[sizeof(file_out) - 1] != '\0')
+	    sudo_fatalx("file_out: strftime overflow");
+    }
 
     if (!expand_iolog_path(dir_in, dir, sizeof(dir), &path_escapes[1], NULL))
 	sudo_fatalx("unable to expand I/O log dir");
@@ -172,18 +180,29 @@ main(int argc, char *argv[])
     char line[2048];
     char *file_in = NULL, *file_out = NULL;
     char *dir_in = NULL, *dir_out = NULL;
-    int state = 0;
-    int errors = 0;
-    int tests = 0;
+    int ch, state = 0, errors = 0, ntests = 0;
 
     initprogname(argc > 0 ? argv[0] : "check_iolog_path");
 
-    if (argc != 2)
+    while ((ch = getopt(argc, argv, "v")) != -1) {
+	switch (ch) {
+	case 'v':
+	    /* ignore */
+	    break;
+	default:
+	    fprintf(stderr, "usage: %s [-v] data\n", getprogname());
+	    return EXIT_FAILURE;
+	}
+    }
+    argc -= optind;
+    argv += optind;
+
+    if (argc != 1)
 	usage();
 
-    fp = fopen(argv[1], "r");
+    fp = fopen(argv[0], "r");
     if (fp == NULL)
-	sudo_fatalx("unable to open %s", argv[1]);
+	sudo_fatalx("unable to open %s", argv[0]);
 
     /*
      * Input consists of 12 lines:
@@ -233,28 +252,28 @@ main(int argc, char *argv[])
 		sudo_fatal(NULL);
 	    break;
 	case 7:
-	    if (dir_in != NULL)
-		free(dir_in);
-	    dir_in = strdup(line);
+	    free(dir_in);
+	    if ((dir_in = strdup(line)) == NULL)
+		sudo_fatal(NULL);
 	    break;
 	case 8:
-	    if (file_in != NULL)
-		free(file_in);
-	    file_in = strdup(line);
+	    free(file_in);
+	    if ((file_in = strdup(line)) == NULL)
+		sudo_fatal(NULL);
 	    break;
 	case 9:
-	    if (dir_out != NULL)
-		free(dir_out);
-	    dir_out = strdup(line);
+	    free(dir_out);
+	    if ((dir_out = strdup(line)) == NULL)
+		sudo_fatal(NULL);
 	    break;
 	case 10:
-	    if (file_out != NULL)
-		free(file_out);
-	    file_out = strdup(line);
+	    free(file_out);
+	    if ((file_out = strdup(line)) == NULL)
+		sudo_fatal(NULL);
 	    break;
 	case 11:
 	    errors += do_check(dir_in, file_in, dir_out, file_out);
-	    tests++;
+	    ntests++;
 	    reset_escape_data(&escape_data);
 	    break;
 	default:
@@ -262,12 +281,16 @@ main(int argc, char *argv[])
 	}
 	state = (state + 1) % MAX_STATE;
     }
+    free(dir_in);
+    free(dir_out);
+    free(file_in);
+    free(file_out);
 
-    if (tests != 0) {
+    if (ntests != 0) {
 	printf("iolog_path: %d test%s run, %d errors, %d%% success rate\n",
-	    tests, tests == 1 ? "" : "s", errors,
-	    (tests - errors) * 100 / tests);
+	    ntests, ntests == 1 ? "" : "s", errors,
+	    (ntests - errors) * 100 / ntests);
     }
 
-    exit(errors);
+    return errors;
 }

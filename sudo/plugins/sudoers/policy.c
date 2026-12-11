@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: ISC
  *
- * Copyright (c) 2010-2020 Todd C. Miller <Todd.Miller@sudo.ws>
+ * Copyright (c) 2010-2024 Todd C. Miller <Todd.Miller@sudo.ws>
  *
  * Permission to use, copy, modify, and distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -31,12 +31,17 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
 
-#include "sudoers.h"
-#include "sudoers_version.h"
-#include "interfaces.h"
+#include <sudoers.h>
+#include <sudoers_version.h>
+#include <timestamp.h>
+#include <interfaces.h>
+#include "auth/sudo_auth.h"
+
+static char **command_info;
 
 /*
  * Command execution args to be filled in: argv, envp and command info.
@@ -49,21 +54,16 @@ struct sudoers_exec_args {
 
 static unsigned int sudo_version;
 static const char *interfaces_string;
-bool sudoers_recovery = true;
 sudo_conv_t sudo_conv;
 sudo_printf_t sudo_printf;
-const char *path_ldap_conf = _PATH_LDAP_CONF;
-const char *path_ldap_secret = _PATH_LDAP_SECRET;
+struct sudo_plugin_event * (*plugin_event_alloc)(void);
+static const char *path_sudoers = _PATH_SUDOERS;
 static bool session_opened;
 
 extern sudo_dso_public struct policy_plugin sudoers_policy;
 
-#ifdef HAVE_BSD_AUTH_H
-extern char *login_style;
-#endif /* HAVE_BSD_AUTH_H */
-
 static int
-parse_bool(const char *line, int varlen, int *flags, int fval)
+parse_bool(const char *line, int varlen, unsigned int *flags, unsigned int fval)
 {
     debug_decl(parse_bool, SUDOERS_DEBUG_PLUGIN);
 
@@ -75,32 +75,40 @@ parse_bool(const char *line, int varlen, int *flags, int fval)
 	CLR(*flags, fval);
 	debug_return_int(false);
     default:
-	sudo_warn(U_("invalid %.*s set by sudo front-end"),
+	sudo_warnx(U_("invalid %.*s set by sudo front-end"),
 	    varlen, line);
 	debug_return_int(-1);
     }
 }
 
+#define RUN_VALID_FLAGS	(MODE_ASKPASS|MODE_PRESERVE_ENV|MODE_RESET_HOME|MODE_IMPLIED_SHELL|MODE_LOGIN_SHELL|MODE_NONINTERACTIVE|MODE_IGNORE_TICKET|MODE_UPDATE_TICKET|MODE_PRESERVE_GROUPS|MODE_SHELL|MODE_RUN|MODE_POLICY_INTERCEPTED)
+#define EDIT_VALID_FLAGS	(MODE_ASKPASS|MODE_NONINTERACTIVE|MODE_IGNORE_TICKET|MODE_UPDATE_TICKET|MODE_EDIT)
+#define LIST_VALID_FLAGS	(MODE_ASKPASS|MODE_NONINTERACTIVE|MODE_IGNORE_TICKET|MODE_UPDATE_TICKET|MODE_LIST|MODE_CHECK)
+#define VALIDATE_VALID_FLAGS	(MODE_ASKPASS|MODE_NONINTERACTIVE|MODE_IGNORE_TICKET|MODE_UPDATE_TICKET|MODE_VALIDATE)
+#define INVALIDATE_VALID_FLAGS	(MODE_ASKPASS|MODE_NONINTERACTIVE|MODE_IGNORE_TICKET|MODE_UPDATE_TICKET|MODE_INVALIDATE)
+
 /*
  * Deserialize args, settings and user_info arrays.
- * Fills in struct sudo_user and other common sudoers state.
+ * Fills in struct sudoers_user_context and other common sudoers state.
  */
-int
-sudoers_policy_deserialize_info(void *v)
+unsigned int
+sudoers_policy_deserialize_info(struct sudoers_context *ctx, void *v,
+    struct defaults_list *defaults)
 {
-    const int edit_mask = MODE_EDIT|MODE_IGNORE_TICKET|MODE_NONINTERACTIVE;
-    struct sudoers_open_info *info = v;
     const char *p, *errstr, *groups = NULL;
+    struct sudoers_open_info *info = v;
+    unsigned int flags = MODE_UPDATE_TICKET;
+    const char *host = NULL;
     const char *remhost = NULL;
+    unsigned char uuid[16];
     char * const *cur;
-    int flags = 0;
     debug_decl(sudoers_policy_deserialize_info, SUDOERS_DEBUG_PLUGIN);
 
 #define MATCHES(s, v)	\
     (strncmp((s), (v), sizeof(v) - 1) == 0)
 
 #define INVALID(v) do {	\
-    sudo_warn(U_("invalid %.*s set by sudo front-end"), \
+    sudo_warnx(U_("invalid %.*s set by sudo front-end"), \
 	(int)(sizeof(v) - 2), (v)); \
 } while (0)
 
@@ -111,11 +119,6 @@ sudoers_policy_deserialize_info(void *v)
     } \
 } while (0)
 
-    if (sudo_gettime_real(&sudo_user.submit_time) == -1) {
-	sudo_warn("%s", U_("unable to get time of day"));
-	goto bad;
-    }
-
     /* Parse sudo.conf plugin args. */
     if (info->plugin_args != NULL) {
 	for (cur = info->plugin_args; *cur != NULL; cur++) {
@@ -124,18 +127,27 @@ sudoers_policy_deserialize_info(void *v)
 		if (val == -1) {
 		    INVALID("error_recovery=");	/* Not a fatal error. */
 		} else {
-		    sudoers_recovery = val;
+		    ctx->parser_conf.recovery = val;
+		}
+		continue;
+	    }
+	    if (MATCHES(*cur, "ignore_perms=")) {
+		int val = sudo_strtobool(*cur + sizeof("ignore_perms=") - 1);
+		if (val == -1) {
+		    INVALID("ignore_perms=");	/* Not a fatal error. */
+		} else {
+		    ctx->parser_conf.ignore_perms = val;
 		}
 		continue;
 	    }
 	    if (MATCHES(*cur, "sudoers_file=")) {
 		CHECK(*cur, "sudoers_file=");
-		sudoers_file = *cur + sizeof("sudoers_file=") - 1;
+		path_sudoers = *cur + sizeof("sudoers_file=") - 1;
 		continue;
 	    }
 	    if (MATCHES(*cur, "sudoers_uid=")) {
 		p = *cur + sizeof("sudoers_uid=") - 1;
-		sudoers_uid = (uid_t) sudo_strtoid(p, &errstr);
+		ctx->parser_conf.sudoers_uid = (uid_t)sudo_strtoid(p, &errstr);
 		if (errstr != NULL) {
 		    sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		    goto bad;
@@ -144,7 +156,7 @@ sudoers_policy_deserialize_info(void *v)
 	    }
 	    if (MATCHES(*cur, "sudoers_gid=")) {
 		p = *cur + sizeof("sudoers_gid=") - 1;
-		sudoers_gid = (gid_t) sudo_strtoid(p, &errstr);
+		ctx->parser_conf.sudoers_gid = (gid_t)sudo_strtoid(p, &errstr);
 		if (errstr != NULL) {
 		    sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		    goto bad;
@@ -153,7 +165,7 @@ sudoers_policy_deserialize_info(void *v)
 	    }
 	    if (MATCHES(*cur, "sudoers_mode=")) {
 		p = *cur + sizeof("sudoers_mode=") - 1;
-		sudoers_mode = sudo_strtomode(p, &errstr);
+		ctx->parser_conf.sudoers_mode = sudo_strtomode(p, &errstr);
 		if (errstr != NULL) {
 		    sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		    goto bad;
@@ -162,25 +174,28 @@ sudoers_policy_deserialize_info(void *v)
 	    }
 	    if (MATCHES(*cur, "ldap_conf=")) {
 		CHECK(*cur, "ldap_conf=");
-		path_ldap_conf = *cur + sizeof("ldap_conf=") - 1;
+		ctx->settings.ldap_conf = *cur + sizeof("ldap_conf=") - 1;
 		continue;
 	    }
 	    if (MATCHES(*cur, "ldap_secret=")) {
 		CHECK(*cur, "ldap_secret=");
-		path_ldap_secret = *cur + sizeof("ldap_secret=") - 1;
+		ctx->settings.ldap_secret = *cur + sizeof("ldap_secret=") - 1;
 		continue;
 	    }
 	}
     }
+    ctx->parser_conf.sudoers_path = path_sudoers;
 
     /* Parse command line settings. */
-    user_closefrom = -1;
+    ctx->settings.flags = 0;
+    ctx->user.closefrom = -1;
+    ctx->sudoedit_nfiles = 0;
+    ctx->mode = 0;
     for (cur = info->settings; *cur != NULL; cur++) {
 	if (MATCHES(*cur, "closefrom=")) {
-	    errno = 0;
 	    p = *cur + sizeof("closefrom=") - 1;
-	    user_closefrom = sudo_strtonum(p, 3, INT_MAX, &errstr);
-	    if (user_closefrom == 0) {
+	    ctx->user.closefrom = (int)sudo_strtonum(p, 3, INT_MAX, &errstr);
+	    if (ctx->user.closefrom == 0) {
 		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		goto bad;
 	    }
@@ -188,30 +203,39 @@ sudoers_policy_deserialize_info(void *v)
 	}
 	if (MATCHES(*cur, "cmnd_chroot=")) {
 	    CHECK(*cur, "cmnd_chroot=");
-	    user_runchroot = *cur + sizeof("cmnd_chroot=") - 1;
+	    ctx->runas.chroot = *cur + sizeof("cmnd_chroot=") - 1;
+	    if (strlen(ctx->runas.chroot) >= PATH_MAX) {
+		sudo_warnx(U_("path name for \"%s\" too long"), "cmnd_chroot");
+		goto bad;
+	    }
 	    continue;
 	}
 	if (MATCHES(*cur, "cmnd_cwd=")) {
 	    CHECK(*cur, "cmnd_cwd=");
-	    user_runcwd = *cur + sizeof("cmnd_cwd=") - 1;
+	    ctx->runas.cwd = *cur + sizeof("cmnd_cwd=") - 1;
+	    if (strlen(ctx->runas.cwd) >= PATH_MAX) {
+		sudo_warnx(U_("path name for \"%s\" too long"), "cmnd_cwd");
+		goto bad;
+	    }
 	    continue;
 	}
 	if (MATCHES(*cur, "runas_user=")) {
 	    CHECK(*cur, "runas_user=");
-	    sudo_user.runas_user = *cur + sizeof("runas_user=") - 1;
-	    SET(sudo_user.flags, RUNAS_USER_SPECIFIED);
+	    ctx->runas.user = *cur + sizeof("runas_user=") - 1;
+	    SET(ctx->settings.flags, RUNAS_USER_SPECIFIED);
 	    continue;
 	}
 	if (MATCHES(*cur, "runas_group=")) {
 	    CHECK(*cur, "runas_group=");
-	    sudo_user.runas_group = *cur + sizeof("runas_group=") - 1;
-	    SET(sudo_user.flags, RUNAS_GROUP_SPECIFIED);
+	    ctx->runas.group = *cur + sizeof("runas_group=") - 1;
+	    SET(ctx->settings.flags, RUNAS_GROUP_SPECIFIED);
 	    continue;
 	}
 	if (MATCHES(*cur, "prompt=")) {
-	    /* Allow epmpty prompt. */
-	    user_prompt = *cur + sizeof("prompt=") - 1;
-	    def_passprompt_override = true;
+	    /* Allow empty prompt. */
+	    ctx->user.prompt = *cur + sizeof("prompt=") - 1;
+	    if (!append_default("passprompt_override", NULL, true, NULL, defaults))
+		goto oom;
 	    continue;
 	}
 	if (MATCHES(*cur, "set_home=")) {
@@ -256,6 +280,12 @@ sudoers_policy_deserialize_info(void *v)
 		goto bad;
 	    continue;
 	}
+	if (MATCHES(*cur, "update_ticket=")) {
+	    if (parse_bool(*cur, sizeof("update_ticket") -1, &flags,
+		MODE_UPDATE_TICKET) == -1)
+		goto bad;
+	    continue;
+	}
 	if (MATCHES(*cur, "noninteractive=")) {
 	    if (parse_bool(*cur, sizeof("noninteractive") - 1, &flags,
 		MODE_NONINTERACTIVE) == -1)
@@ -270,38 +300,44 @@ sudoers_policy_deserialize_info(void *v)
 	}
 	if (MATCHES(*cur, "login_class=")) {
 	    CHECK(*cur, "login_class=");
-	    login_class = *cur + sizeof("login_class=") - 1;
-	    def_use_loginclass = true;
+	    ctx->runas.class = *cur + sizeof("login_class=") - 1;
+	    if (!append_default("use_loginclass", NULL, true, NULL, defaults))
+		goto oom;
 	    continue;
 	}
-#ifdef HAVE_PRIV_SET
-	if (MATCHES(*cur, "runas_privs=")) {
-	    CHECK(*cur, "runas_privs=");
-	    def_privs = *cur + sizeof("runas_privs=") - 1;
+	if (MATCHES(*cur, "intercept_ptrace=")) {
+	    if (parse_bool(*cur, sizeof("intercept_ptrace") - 1, &ctx->settings.flags,
+		    HAVE_INTERCEPT_PTRACE) == -1)
+		goto bad;
 	    continue;
 	}
-	if (MATCHES(*cur, "runas_limitprivs=")) {
-	    CHECK(*cur, "runas_limitprivs=");
-	    def_limitprivs = *cur + sizeof("runas_limitprivs=") - 1;
+	if (MATCHES(*cur, "intercept_setid=")) {
+	    if (parse_bool(*cur, sizeof("intercept_setid") - 1, &ctx->settings.flags,
+		    CAN_INTERCEPT_SETID) == -1)
+		goto bad;
 	    continue;
 	}
-#endif /* HAVE_PRIV_SET */
-#ifdef HAVE_SELINUX
 	if (MATCHES(*cur, "selinux_role=")) {
 	    CHECK(*cur, "selinux_role=");
-	    user_role = *cur + sizeof("selinux_role=") - 1;
+	    free(ctx->runas.role);
+	    ctx->runas.role = strdup(*cur + sizeof("selinux_role=") - 1);
+	    if (ctx->runas.role == NULL)
+		goto oom;
 	    continue;
 	}
 	if (MATCHES(*cur, "selinux_type=")) {
 	    CHECK(*cur, "selinux_type=");
-	    user_type = *cur + sizeof("selinux_type=") - 1;
+	    free(ctx->runas.type);
+	    ctx->runas.type = strdup(*cur + sizeof("selinux_type=") - 1);
+	    if (ctx->runas.type == NULL)
+		goto oom;
 	    continue;
 	}
-#endif /* HAVE_SELINUX */
 #ifdef HAVE_BSD_AUTH_H
 	if (MATCHES(*cur, "bsdauth_type=")) {
-	    CHECK(*cur, "login_style=");
-	    login_style = *cur + sizeof("bsdauth_type=") - 1;
+	    CHECK(*cur, "bsdauth_type=");
+	    p = *cur + sizeof("bsdauth_type=") - 1;
+	    bsdauth_set_style(p);
 	    continue;
 	}
 #endif /* HAVE_BSD_AUTH_H */
@@ -314,13 +350,14 @@ sudoers_policy_deserialize_info(void *v)
 	    continue;
 	}
 	if (MATCHES(*cur, "max_groups=")) {
-	    errno = 0;
+	    int max_groups;
 	    p = *cur + sizeof("max_groups=") - 1;
-	    sudo_user.max_groups = sudo_strtonum(p, 1, INT_MAX, &errstr);
-	    if (sudo_user.max_groups == 0) {
+	    max_groups = (int)sudo_strtonum(p, 1, 1024, &errstr);
+	    if (max_groups == 0) {
 		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		goto bad;
 	    }
+	    sudo_pwutil_set_max_groups(max_groups);
 	    continue;
 	}
 	if (MATCHES(*cur, "remote_host=")) {
@@ -330,8 +367,8 @@ sudoers_policy_deserialize_info(void *v)
 	}
 	if (MATCHES(*cur, "timeout=")) {
 	    p = *cur + sizeof("timeout=") - 1;
-	    user_timeout = parse_timeout(p);
-	    if (user_timeout == -1) {
+	    ctx->user.timeout = parse_timeout(p);
+	    if (ctx->user.timeout == -1) {
 		if (errno == ERANGE)
 		    sudo_warnx(U_("%s: %s"), p, U_("timeout value too large"));
 		else
@@ -340,35 +377,57 @@ sudoers_policy_deserialize_info(void *v)
 	    }
 	    continue;
 	}
+	if (MATCHES(*cur, "askpass=")) {
+	    if (parse_bool(*cur, sizeof("askpass") - 1, &flags,
+		MODE_ASKPASS) == -1)
+		goto bad;
+	    continue;
+	}
 #ifdef ENABLE_SUDO_PLUGIN_API
 	if (MATCHES(*cur, "plugin_dir=")) {
 	    CHECK(*cur, "plugin_dir=");
-	    path_plugin_dir = *cur + sizeof("plugin_dir=") - 1;
+	    ctx->settings.plugin_dir = *cur + sizeof("plugin_dir=") - 1;
 	    continue;
 	}
 #endif
     }
+    /* Ignore ticket trumps update. */
+    if (ISSET(flags, MODE_IGNORE_TICKET))
+	CLR(flags, MODE_UPDATE_TICKET);
 
-    /* Sudo front-end should restrict mode flags for sudoedit. */
-    if (ISSET(flags, MODE_EDIT) && (flags & edit_mask) != flags) {
-	sudo_warnx(U_("invalid mode flags from sudo front end: 0x%x"), flags);
-	goto bad;
-    }
-
-    user_gid = (gid_t)-1;
-    user_sid = (pid_t)-1;
-    user_uid = (gid_t)-1;
-    user_umask = (mode_t)-1;
+    ctx->user.gid = (gid_t)-1;
+    ctx->user.uid = (gid_t)-1;
+    ctx->user.umask = (mode_t)-1;
+    ctx->user.ttydev = NODEV;
     for (cur = info->user_info; *cur != NULL; cur++) {
 	if (MATCHES(*cur, "user=")) {
 	    CHECK(*cur, "user=");
-	    if ((user_name = strdup(*cur + sizeof("user=") - 1)) == NULL)
+	    free(ctx->user.name);
+	    if ((ctx->user.name = strdup(*cur + sizeof("user=") - 1)) == NULL)
 		goto oom;
+	    continue;
+	}
+	if (MATCHES(*cur, "euid=")) {
+	    p = *cur + sizeof("euid=") - 1;
+	    ctx->user.euid = (uid_t) sudo_strtoid(p, &errstr);
+	    if (errstr != NULL) {
+		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
+		goto bad;
+	    }
 	    continue;
 	}
 	if (MATCHES(*cur, "uid=")) {
 	    p = *cur + sizeof("uid=") - 1;
-	    user_uid = (uid_t) sudo_strtoid(p, &errstr);
+	    ctx->user.uid = (uid_t) sudo_strtoid(p, &errstr);
+	    if (errstr != NULL) {
+		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
+		goto bad;
+	    }
+	    continue;
+	}
+	if (MATCHES(*cur, "egid=")) {
+	    p = *cur + sizeof("egid=") - 1;
+	    ctx->user.egid = (gid_t) sudo_strtoid(p, &errstr);
 	    if (errstr != NULL) {
 		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		goto bad;
@@ -377,7 +436,7 @@ sudoers_policy_deserialize_info(void *v)
 	}
 	if (MATCHES(*cur, "gid=")) {
 	    p = *cur + sizeof("gid=") - 1;
-	    user_gid = (gid_t) sudo_strtoid(p, &errstr);
+	    ctx->user.gid = (gid_t) sudo_strtoid(p, &errstr);
 	    if (errstr != NULL) {
 		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		goto bad;
@@ -391,47 +450,75 @@ sudoers_policy_deserialize_info(void *v)
 	}
 	if (MATCHES(*cur, "cwd=")) {
 	    CHECK(*cur, "cwd=");
-	    if ((user_cwd = strdup(*cur + sizeof("cwd=") - 1)) == NULL)
+	    free(ctx->user.cwd);
+	    if ((ctx->user.cwd = strdup(*cur + sizeof("cwd=") - 1)) == NULL)
 		goto oom;
 	    continue;
 	}
 	if (MATCHES(*cur, "tty=")) {
 	    CHECK(*cur, "tty=");
-	    if ((user_ttypath = strdup(*cur + sizeof("tty=") - 1)) == NULL)
+	    free(ctx->user.ttypath);
+	    if ((ctx->user.ttypath = strdup(*cur + sizeof("tty=") - 1)) == NULL)
 		goto oom;
-	    user_tty = user_ttypath;
-	    if (strncmp(user_tty, _PATH_DEV, sizeof(_PATH_DEV) - 1) == 0)
-		user_tty += sizeof(_PATH_DEV) - 1;
+	    ctx->user.tty = ctx->user.ttypath;
+	    if (strncmp(ctx->user.tty, _PATH_DEV, sizeof(_PATH_DEV) - 1) == 0)
+		ctx->user.tty += sizeof(_PATH_DEV) - 1;
+	    continue;
+	}
+	if (MATCHES(*cur, "ttydev=")) {
+	    long long llval;
+
+	    /*
+	     * dev_t can be signed or unsigned.  The front-end formats it
+	     * as long long (signed).  We allow the full range of values
+	     * which should work with either signed or unsigned dev_t.
+	     */
+	    p = *cur + sizeof("ttydev=") - 1;
+	    llval = sudo_strtonum(p, LLONG_MIN, LLONG_MAX, &errstr);
+	    if (errstr != NULL) {
+		/* Front end bug?  Not a fatal error. */
+		INVALID("ttydev=");
+		continue;
+	    }
+	    ctx->user.ttydev = (dev_t)llval;
 	    continue;
 	}
 	if (MATCHES(*cur, "host=")) {
 	    CHECK(*cur, "host=");
-	    if ((user_host = strdup(*cur + sizeof("host=") - 1)) == NULL)
-		goto oom;
-	    if ((p = strchr(user_host, '.')) != NULL) {
-		user_shost = strndup(user_host, (size_t)(p - user_host));
-		if (user_shost == NULL)
-		    goto oom;
-	    } else {
-		user_shost = user_host;
-	    }
+	    host = *cur + sizeof("host=") - 1;
 	    continue;
 	}
 	if (MATCHES(*cur, "lines=")) {
-	    errno = 0;
 	    p = *cur + sizeof("lines=") - 1;
-	    sudo_user.lines = sudo_strtonum(p, 1, INT_MAX, &errstr);
-	    if (sudo_user.lines == 0) {
+	    ctx->user.lines = (int)sudo_strtonum(p, 1, INT_MAX, &errstr);
+	    if (ctx->user.lines == 0) {
 		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		goto bad;
 	    }
 	    continue;
 	}
 	if (MATCHES(*cur, "cols=")) {
-	    errno = 0;
 	    p = *cur + sizeof("cols=") - 1;
-	    sudo_user.cols = sudo_strtonum(p, 1, INT_MAX, &errstr);
-	    if (sudo_user.cols == 0) {
+	    ctx->user.cols = (int)sudo_strtonum(p, 1, INT_MAX, &errstr);
+	    if (ctx->user.cols == 0) {
+		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
+		goto bad;
+	    }
+	    continue;
+	}
+	if (MATCHES(*cur, "pid=")) {
+	    p = *cur + sizeof("pid=") - 1;
+	    ctx->user.pid = (pid_t) sudo_strtoid(p, &errstr);
+	    if (errstr != NULL) {
+		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
+		goto bad;
+	    }
+	    continue;
+	}
+	if (MATCHES(*cur, "ppid=")) {
+	    p = *cur + sizeof("ppid=") - 1;
+	    ctx->user.ppid = (pid_t) sudo_strtoid(p, &errstr);
+	    if (errstr != NULL) {
 		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		goto bad;
 	    }
@@ -439,7 +526,16 @@ sudoers_policy_deserialize_info(void *v)
 	}
 	if (MATCHES(*cur, "sid=")) {
 	    p = *cur + sizeof("sid=") - 1;
-	    user_sid = (pid_t) sudo_strtoid(p, &errstr);
+	    ctx->user.sid = (pid_t) sudo_strtoid(p, &errstr);
+	    if (errstr != NULL) {
+		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
+		goto bad;
+	    }
+	    continue;
+	}
+	if (MATCHES(*cur, "tcpgid=")) {
+	    p = *cur + sizeof("tcpgid=") - 1;
+	    ctx->user.tcpgid = (pid_t) sudo_strtoid(p, &errstr);
 	    if (errstr != NULL) {
 		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		goto bad;
@@ -448,7 +544,7 @@ sudoers_policy_deserialize_info(void *v)
 	}
 	if (MATCHES(*cur, "umask=")) {
 	    p = *cur + sizeof("umask=") - 1;
-	    sudo_user.umask = sudo_strtomode(p, &errstr);
+	    ctx->user.umask = sudo_strtomode(p, &errstr);
 	    if (errstr != NULL) {
 		sudo_warnx(U_("%s: %s"), *cur, U_(errstr));
 		goto bad;
@@ -458,57 +554,61 @@ sudoers_policy_deserialize_info(void *v)
     }
 
     /* User name, user-ID, group-ID and host name must be specified. */
-    if (user_name == NULL) {
+    if (ctx->user.name == NULL) {
 	sudo_warnx("%s", U_("user name not set by sudo front-end"));
 	goto bad;
     }
-    if (user_uid == (uid_t)-1) {
+    if (ctx->user.uid == (uid_t)-1) {
 	sudo_warnx("%s", U_("user-ID not set by sudo front-end"));
 	goto bad;
     }
-    if (user_gid == (gid_t)-1) {
+    if (ctx->user.gid == (gid_t)-1) {
 	sudo_warnx("%s", U_("group-ID not set by sudo front-end"));
 	goto bad;
     }
-    if (user_host == NULL) {
+    if (host == NULL) {
 	sudo_warnx("%s", U_("host name not set by sudo front-end"));
 	goto bad;
     }
 
-    if ((user_runhost = strdup(remhost ? remhost : user_host)) == NULL)
-	goto oom;
-    if ((p = strchr(user_runhost, '.')) != NULL) {
-	user_srunhost = strndup(user_runhost, (size_t)(p - user_runhost));
-	if (user_srunhost == NULL)
-	    goto oom;
-    } else {
-	user_srunhost = user_runhost;
+    if (!sudoers_sethost(ctx, host, remhost)) {
+	/* sudoers_sethost() will print a warning on error. */
+	goto bad;
     }
-    if (user_cwd == NULL) {
-	if ((user_cwd = strdup("unknown")) == NULL)
+    if (ctx->user.tty == NULL) {
+	if ((ctx->user.tty = strdup("unknown")) == NULL)
 	    goto oom;
-    }
-    if (user_runcwd == NULL) {
-	if ((user_runcwd = strdup(user_cwd)) == NULL)
-	    goto oom;
-    }
-    if (user_tty == NULL) {
-	if ((user_tty = strdup("unknown")) == NULL)
-	    goto oom;
-	/* user_ttypath remains NULL */
+	/* ctx->user.ttypath remains NULL */
     }
 
-    if (groups != NULL) {
+    ctx->user.pw = sudo_getpwnam(ctx->user.name);
+    if (ctx->user.pw != NULL && groups != NULL) {
 	/* sudo_parse_gids() will print a warning on error. */
-	user_ngids = sudo_parse_gids(groups, &user_gid, &user_gids);
-	if (user_ngids == -1)
+	GETGROUPS_T *gids;
+	int ngids = sudo_parse_gids(groups, &ctx->user.gid, &gids);
+	if (ngids == -1)
 	    goto bad;
+
+	/* sudo_set_gidlist will adopt gids[] */
+	if (sudo_set_gidlist(ctx->user.pw, ngids, gids, NULL, ENTRY_TYPE_FRONTEND) == -1) {
+	    free(gids);
+	    goto bad;
+	}
+    }
+
+    /* ttydev is only set in user_info[] for API 1.22 and above. */
+    if (ctx->user.ttydev == NODEV && ctx->user.ttypath != NULL) {
+	struct stat sb;
+	if (stat(ctx->user.ttypath, &sb) == 0)
+	    ctx->user.ttydev = sb.st_rdev;
+	else
+	    sudo_warn("%s", ctx->user.ttypath);
     }
 
     /* umask is only set in user_info[] for API 1.10 and above. */
-    if (user_umask == (mode_t)-1) {
-	user_umask = umask(0);
-	umask(user_umask);
+    if (ctx->user.umask == (mode_t)-1) {
+	ctx->user.umask = umask(0);
+	umask(ctx->user.umask);
     }
 
     /* Always reset the environment for a login shell. */
@@ -516,7 +616,31 @@ sudoers_policy_deserialize_info(void *v)
 	def_env_reset = true;
 
     /* Some systems support fexecve() which we use for digest matches. */
-    cmnd_fd = -1;
+    ctx->runas.execfd = -1;
+
+    /* Create a UUID to store in the event log. */
+    sudo_uuid_create(uuid);
+    if (sudo_uuid_to_string(uuid, ctx->uuid_str, sizeof(ctx->uuid_str)) == NULL) {
+	sudo_warnx("%s", U_("unable to generate UUID"));
+	goto bad;
+    }
+
+    /*
+     * Set intercept defaults based on flags set above.
+     * We pass -1 as the operator to indicate it is set by the front end.
+     */
+    if (ISSET(ctx->settings.flags, HAVE_INTERCEPT_PTRACE)) {
+	if (!append_default("intercept_type", "trace", -1, NULL, defaults))
+	    goto oom;
+    }
+    if (ISSET(ctx->settings.flags, CAN_INTERCEPT_SETID)) {
+	if (!append_default("intercept_allow_setid", NULL, -1, NULL, defaults))
+	    goto oom;
+    }
+
+#ifdef NO_ROOT_MAILER
+    eventlog_set_mailuid(ctx->user.uid);
+#endif
 
     /* Dump settings and user info (XXX - plugin args) */
     for (cur = info->settings; *cur != NULL; cur++)
@@ -527,95 +651,74 @@ sudoers_policy_deserialize_info(void *v)
 #undef MATCHES
 #undef INVALID
 #undef CHECK
-    debug_return_int(flags);
+    debug_return_uint(flags);
 
 oom:
     sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 bad:
-    debug_return_int(MODE_ERROR);
-}
-
-/*
- * Convert struct list_members to a comma-separated string with
- * the given variable name.
- */
-static char *
-serialize_list(const char *varname, struct list_members *members)
-{
-    struct list_member *lm, *next;
-    size_t len, result_size;
-    char *result;
-    debug_decl(serialize_list, SUDOERS_DEBUG_PLUGIN);
-
-    result_size = strlen(varname) + 1;
-    SLIST_FOREACH(lm, members, entries) {
-	result_size += strlen(lm->value) + 1;
-    }
-    if ((result = malloc(result_size)) == NULL)
-	goto bad;
-    /* No need to check len for overflow here. */
-    len = strlcpy(result, varname, result_size);
-    result[len++] = '=';
-    result[len] = '\0';
-    SLIST_FOREACH_SAFE(lm, members, entries, next) {
-	len = strlcat(result, lm->value, result_size);
-	if (len + (next != NULL) >= result_size) {
-	    sudo_warnx(U_("internal error, %s overflow"), __func__);
-	    goto bad;
-	}
-	if (next != NULL) {
-	    result[len++] = ',';
-	    result[len] = '\0';
-	}
-    }
-    debug_return_str(result);
-bad:
-    free(result);
-    debug_return_str(NULL);
+    debug_return_uint(MODE_ERROR);
 }
 
 /*
  * Store the execution environment and other front-end settings.
  * Builds up the command_info list and sets argv and envp.
  * Consumes iolog_path if not NULL.
- * Returns 1 on success and -1 on error.
+ * Returns true on success, else false.
  */
 bool
-sudoers_policy_store_result(bool accepted, char *argv[], char *envp[],
-    mode_t cmnd_umask, char *iolog_path, void *v)
+sudoers_policy_store_result(struct sudoers_context *ctx, bool accepted,
+    char *argv[], char *envp[], mode_t cmnd_umask, char *iolog_path, void *v)
 {
     struct sudoers_exec_args *exec_args = v;
-    char **command_info;
-    int info_len = 0;
+    unsigned int info_len = 0;
     debug_decl(sudoers_policy_store_result, SUDOERS_DEBUG_PLUGIN);
 
     if (exec_args == NULL)
 	debug_return_bool(true);	/* nothing to do */
 
+    /* Free old data, if any. */
+    if (command_info != NULL) {
+	char **cur;
+	sudoers_gc_remove(GC_VECTOR, command_info);
+	for (cur = command_info; *cur != NULL; cur++)
+	    free(*cur);
+	free(command_info);
+    }
+
     /* Increase the length of command_info as needed, it is *not* checked. */
-    command_info = calloc(55, sizeof(char *));
+    command_info = calloc(74, sizeof(char *));
     if (command_info == NULL)
 	goto oom;
 
-    if (safe_cmnd != NULL) {
-	command_info[info_len] = sudo_new_key_val("command", safe_cmnd);
+    if (ctx->runas.cmnd != NULL) {
+	command_info[info_len] = sudo_new_key_val("command", ctx->runas.cmnd);
 	if (command_info[info_len++] == NULL)
 	    goto oom;
     }
-    if (def_log_input || def_log_output) {
+    if (def_log_subcmds) {
+	if ((command_info[info_len++] = strdup("log_subcmds=true")) == NULL)
+	    goto oom;
+    }
+    if (iolog_enabled) {
 	if (iolog_path)
 	    command_info[info_len++] = iolog_path;	/* now owned */
-	if (def_log_input) {
+	if (def_log_stdin) {
 	    if ((command_info[info_len++] = strdup("iolog_stdin=true")) == NULL)
 		goto oom;
+	}
+	if (def_log_stdout) {
+	    if ((command_info[info_len++] = strdup("iolog_stdout=true")) == NULL)
+		goto oom;
+	}
+	if (def_log_stderr) {
+	    if ((command_info[info_len++] = strdup("iolog_stderr=true")) == NULL)
+		goto oom;
+	}
+	if (def_log_ttyin) {
 	    if ((command_info[info_len++] = strdup("iolog_ttyin=true")) == NULL)
 		goto oom;
 	}
-	if (def_log_output) {
-	    if ((command_info[info_len++] = strdup("iolog_stdout=true")) == NULL)
-		goto oom;
-	    if ((command_info[info_len++] = strdup("iolog_stderr=true")) == NULL)
-		goto oom;
+	if (def_log_ttyout) {
 	    if ((command_info[info_len++] = strdup("iolog_ttyout=true")) == NULL)
 		goto oom;
 	}
@@ -627,14 +730,29 @@ sudoers_policy_store_result(bool accepted, char *argv[], char *envp[],
 	    if ((command_info[info_len++] = strdup("iolog_flush=true")) == NULL)
 		goto oom;
 	}
+	if ((command_info[info_len++] = sudo_new_key_val("log_passwords",
+		def_log_passwords ? "true" : "false")) == NULL)
+	    goto oom;
+	if (!SLIST_EMPTY(&def_passprompt_regex)) {
+	    char *passprompt_regex =
+		serialize_list("passprompt_regex", &def_passprompt_regex);
+	    if (passprompt_regex == NULL)
+		goto oom;
+	    command_info[info_len++] = passprompt_regex;
+	}
 	if (def_maxseq != NULL) {
-	    if (asprintf(&command_info[info_len++], "maxseq=%s", def_maxseq) == -1)
+	    if ((command_info[info_len++] = sudo_new_key_val("maxseq", def_maxseq)) == NULL)
 		goto oom;
 	}
     }
-    if (ISSET(sudo_mode, MODE_EDIT)) {
+    if (ISSET(ctx->mode, MODE_EDIT)) {
 	if ((command_info[info_len++] = strdup("sudoedit=true")) == NULL)
 	    goto oom;
+	if (ctx->sudoedit_nfiles > 0) {
+	    if (asprintf(&command_info[info_len++], "sudoedit_nfiles=%d",
+		ctx->sudoedit_nfiles) == -1)
+		goto oom;
+	}
 	if (!def_sudoedit_checkdir) {
 	    if ((command_info[info_len++] = strdup("sudoedit_checkdir=false")) == NULL)
 		goto oom;
@@ -645,47 +763,47 @@ sudoers_policy_store_result(bool accepted, char *argv[], char *envp[],
 	}
     }
     if (def_runcwd && strcmp(def_runcwd, "*") != 0) {
-	/* Set cwd to explicit value in sudoers. */
-	if (!expand_tilde(&def_runcwd, runas_pw->pw_name)) {
+	/* Set cwd to explicit value (sudoers or user-specified). */
+	if (!expand_tilde(&def_runcwd, ctx->runas.pw->pw_name)) {
 	    sudo_warnx(U_("invalid working directory: %s"), def_runcwd);
 	    goto bad;
 	}
 	if ((command_info[info_len++] = sudo_new_key_val("cwd", def_runcwd)) == NULL)
 	    goto oom;
-    } else if (ISSET(sudo_mode, MODE_LOGIN_SHELL)) {
+    } else if (ISSET(ctx->mode, MODE_LOGIN_SHELL)) {
 	/* Set cwd to run user's homedir. */
-	if ((command_info[info_len++] = sudo_new_key_val("cwd", runas_pw->pw_dir)) == NULL)
+	if ((command_info[info_len++] = sudo_new_key_val("cwd", ctx->runas.pw->pw_dir)) == NULL)
 	    goto oom;
 	if ((command_info[info_len++] = strdup("cwd_optional=true")) == NULL)
 	    goto oom;
     }
-    if ((command_info[info_len++] = sudo_new_key_val("runas_user", runas_pw->pw_name)) == NULL)
+    if ((command_info[info_len++] = sudo_new_key_val("runas_user", ctx->runas.pw->pw_name)) == NULL)
 	goto oom;
-    if (runas_gr != NULL) {
-	if ((command_info[info_len++] = sudo_new_key_val("runas_group", runas_gr->gr_name)) == NULL)
+    if (ctx->runas.gr != NULL) {
+	if ((command_info[info_len++] = sudo_new_key_val("runas_group", ctx->runas.gr->gr_name)) == NULL)
 	    goto oom;
     }
     if (def_stay_setuid) {
 	if (asprintf(&command_info[info_len++], "runas_uid=%u",
-	    (unsigned int)user_uid) == -1)
+	    (unsigned int)ctx->user.uid) == -1)
 	    goto oom;
 	if (asprintf(&command_info[info_len++], "runas_gid=%u",
-	    (unsigned int)user_gid) == -1)
+	    (unsigned int)ctx->user.gid) == -1)
 	    goto oom;
 	if (asprintf(&command_info[info_len++], "runas_euid=%u",
-	    (unsigned int)runas_pw->pw_uid) == -1)
+	    (unsigned int)ctx->runas.pw->pw_uid) == -1)
 	    goto oom;
 	if (asprintf(&command_info[info_len++], "runas_egid=%u",
-	    runas_gr ? (unsigned int)runas_gr->gr_gid :
-	    (unsigned int)runas_pw->pw_gid) == -1)
+	    ctx->runas.gr ? (unsigned int)ctx->runas.gr->gr_gid :
+	    (unsigned int)ctx->runas.pw->pw_gid) == -1)
 	    goto oom;
     } else {
 	if (asprintf(&command_info[info_len++], "runas_uid=%u",
-	    (unsigned int)runas_pw->pw_uid) == -1)
+	    (unsigned int)ctx->runas.pw->pw_uid) == -1)
 	    goto oom;
 	if (asprintf(&command_info[info_len++], "runas_gid=%u",
-	    runas_gr ? (unsigned int)runas_gr->gr_gid :
-	    (unsigned int)runas_pw->pw_gid) == -1)
+	    ctx->runas.gr ? (unsigned int)ctx->runas.gr->gr_gid :
+	    (unsigned int)ctx->runas.pw->pw_gid) == -1)
 	    goto oom;
     }
     if (def_preserve_groups) {
@@ -699,37 +817,44 @@ sudoers_policy_store_result(bool accepted, char *argv[], char *envp[],
 	struct gid_list *gidlist;
 
 	/* Only use results from a group db query, not the front end. */
-	gidlist = sudo_get_gidlist(runas_pw, ENTRY_TYPE_QUERIED);
+	gidlist = sudo_get_gidlist(ctx->runas.pw, ENTRY_TYPE_QUERIED);
 
 	/* We reserve an extra spot in the list for the effective gid. */
 	glsize = sizeof("runas_groups=") - 1 +
-	    ((gidlist->ngids + 1) * (MAX_UID_T_LEN + 1));
+	    (((size_t)gidlist->ngids + 1) * (STRLEN_MAX_UNSIGNED(gid_t) + 1));
 	gid_list = malloc(glsize);
-	if (gid_list == NULL)
+	if (gid_list == NULL) {
+	    sudo_gidlist_delref(gidlist);
 	    goto oom;
+	}
 	memcpy(gid_list, "runas_groups=", sizeof("runas_groups=") - 1);
 	cp = gid_list + sizeof("runas_groups=") - 1;
+	glsize -= (size_t)(cp - gid_list);
 
 	/* On BSD systems the effective gid is the first group in the list. */
-	egid = runas_gr ? (unsigned int)runas_gr->gr_gid :
-	    (unsigned int)runas_pw->pw_gid;
-	len = snprintf(cp, glsize - (cp - gid_list), "%u", (unsigned int)egid);
-	if (len < 0 || (size_t)len >= glsize - (cp - gid_list)) {
+	egid = ctx->runas.gr ? (unsigned int)ctx->runas.gr->gr_gid :
+	    (unsigned int)ctx->runas.pw->pw_gid;
+	len = snprintf(cp, glsize, "%u", (unsigned int)egid);
+	if (len < 0 || (size_t)len >= glsize) {
 	    sudo_warnx(U_("internal error, %s overflow"), __func__);
 	    free(gid_list);
+	    sudo_gidlist_delref(gidlist);
 	    goto bad;
 	}
 	cp += len;
+	glsize -= (size_t)len;
 	for (i = 0; i < gidlist->ngids; i++) {
 	    if (gidlist->gids[i] != egid) {
-		len = snprintf(cp, glsize - (cp - gid_list), ",%u",
-		     (unsigned int) gidlist->gids[i]);
-		if (len < 0 || (size_t)len >= glsize - (cp - gid_list)) {
+		len = snprintf(cp, glsize, ",%u",
+		     (unsigned int)gidlist->gids[i]);
+		if (len < 0 || (size_t)len >= glsize) {
 		    sudo_warnx(U_("internal error, %s overflow"), __func__);
 		    free(gid_list);
+		    sudo_gidlist_delref(gidlist);
 		    goto bad;
 		}
 		cp += len;
+		glsize -= (size_t)len;
 	    }
 	}
 	command_info[info_len++] = gid_list;
@@ -741,6 +866,18 @@ sudoers_policy_store_result(bool accepted, char *argv[], char *envp[],
     }
     if (def_ignore_iolog_errors) {
 	if ((command_info[info_len++] = strdup("ignore_iolog_errors=true")) == NULL)
+	    goto oom;
+    }
+    if (def_intercept) {
+	if ((command_info[info_len++] = strdup("intercept=true")) == NULL)
+	    goto oom;
+    }
+    if (def_intercept_type == trace) {
+	if ((command_info[info_len++] = strdup("use_ptrace=true")) == NULL)
+	    goto oom;
+    }
+    if (def_intercept_verify) {
+	if ((command_info[info_len++] = strdup("intercept_verify=true")) == NULL)
 	    goto oom;
     }
     if (def_noexec) {
@@ -760,7 +897,7 @@ sudoers_policy_store_result(bool accepted, char *argv[], char *envp[],
 	    goto oom;
     }
     if (def_utmp_runas) {
-	if ((command_info[info_len++] = sudo_new_key_val("utmp_user", runas_pw->pw_name)) == NULL)
+	if ((command_info[info_len++] = sudo_new_key_val("utmp_user", ctx->runas.pw->pw_name)) == NULL)
 	    goto oom;
     }
     if (def_iolog_mode != (S_IRUSR|S_IWUSR)) {
@@ -806,15 +943,15 @@ sudoers_policy_store_result(bool accepted, char *argv[], char *envp[],
             goto oom;
     }
 
-    if (def_command_timeout > 0 || user_timeout > 0) {
-	int timeout = user_timeout;
-	if (timeout == 0 || def_command_timeout < timeout)
+    if (def_command_timeout > 0 || ctx->user.timeout > 0) {
+	int timeout = ctx->user.timeout;
+    if (timeout == 0 || (def_command_timeout > 0 && def_command_timeout < timeout))
 	    timeout = def_command_timeout;
 	if (asprintf(&command_info[info_len++], "timeout=%u", timeout) == -1)
 	    goto oom;
     }
     if (def_runchroot != NULL && strcmp(def_runchroot, "*") != 0) {
-	if (!expand_tilde(&def_runchroot, runas_pw->pw_name)) {
+	if (!expand_tilde(&def_runchroot, ctx->runas.pw->pw_name)) {
 	    sudo_warnx(U_("invalid chroot directory: %s"), def_runchroot);
 	    goto bad;
 	}
@@ -825,55 +962,111 @@ sudoers_policy_store_result(bool accepted, char *argv[], char *envp[],
 	if (asprintf(&command_info[info_len++], "umask=0%o", (unsigned int)cmnd_umask) == -1)
 	    goto oom;
     }
-    if (force_umask) {
+    if (sudoers_override_umask()) {
 	if ((command_info[info_len++] = strdup("umask_override=true")) == NULL)
 	    goto oom;
     }
-    if (cmnd_fd != -1) {
+    if (ctx->runas.execfd != -1) {
 	if (sudo_version < SUDO_API_MKVERSION(1, 9)) {
 	    /* execfd only supported by plugin API 1.9 and higher */
-	    close(cmnd_fd);
-	    cmnd_fd = -1;
+	    close(ctx->runas.execfd);
+	    ctx->runas.execfd = -1;
 	} else {
-	    if (asprintf(&command_info[info_len++], "execfd=%d", cmnd_fd) == -1)
+	    if (asprintf(&command_info[info_len++], "execfd=%d", ctx->runas.execfd) == -1)
 		goto oom;
 	}
     }
+    if (def_rlimit_as != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_as", def_rlimit_as)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_core != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_core", def_rlimit_core)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_cpu != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_cpu", def_rlimit_cpu)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_data != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_data", def_rlimit_data)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_fsize != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_fsize", def_rlimit_fsize)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_locks != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_locks", def_rlimit_locks)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_memlock != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_memlock", def_rlimit_memlock)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_nofile != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_nofile", def_rlimit_nofile)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_nproc != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_nproc", def_rlimit_nproc)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_rss != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_rss", def_rlimit_rss)) == NULL)
+            goto oom;
+    }
+    if (def_rlimit_stack != NULL) {
+        if ((command_info[info_len++] = sudo_new_key_val("rlimit_stack", def_rlimit_stack)) == NULL)
+            goto oom;
+    }
+    if (ctx->source != NULL) {
+	command_info[info_len] = sudo_new_key_val("source", ctx->source);
+	if (command_info[info_len++] == NULL)
+	    goto oom;
+    }
 #ifdef HAVE_LOGIN_CAP_H
     if (def_use_loginclass) {
-	if ((command_info[info_len++] = sudo_new_key_val("login_class", login_class)) == NULL)
+	if ((command_info[info_len++] = sudo_new_key_val("login_class", ctx->runas.class)) == NULL)
 	    goto oom;
     }
 #endif /* HAVE_LOGIN_CAP_H */
-#ifdef HAVE_SELINUX
-    if (def_selinux && user_role != NULL) {
-	if ((command_info[info_len++] = sudo_new_key_val("selinux_role", user_role)) == NULL)
+    if (def_selinux && ctx->runas.role != NULL) {
+	if ((command_info[info_len++] = sudo_new_key_val("selinux_role", ctx->runas.role)) == NULL)
 	    goto oom;
     }
-    if (def_selinux && user_type != NULL) {
-	if ((command_info[info_len++] = sudo_new_key_val("selinux_type", user_type)) == NULL)
+    if (def_selinux && ctx->runas.type != NULL) {
+	if ((command_info[info_len++] = sudo_new_key_val("selinux_type", ctx->runas.type)) == NULL)
 	    goto oom;
     }
-#endif /* HAVE_SELINUX */
-#ifdef HAVE_PRIV_SET
-    if (runas_privs != NULL) {
-	if ((command_info[info_len++] = sudo_new_key_val("runas_privs", runas_privs)) == NULL)
+    if (ctx->runas.apparmor_profile != NULL) {
+	if ((command_info[info_len++] = sudo_new_key_val("apparmor_profile", ctx->runas.apparmor_profile)) == NULL)
 	    goto oom;
     }
-    if (runas_limitprivs != NULL) {
-	if ((command_info[info_len++] = sudo_new_key_val("runas_limitprivs", runas_limitprivs)) == NULL)
+    if (ctx->runas.privs != NULL) {
+	if ((command_info[info_len++] = sudo_new_key_val("runas_privs", ctx->runas.privs)) == NULL)
 	    goto oom;
     }
-#endif /* HAVE_SELINUX */
+    if (ctx->runas.limitprivs != NULL) {
+	if ((command_info[info_len++] = sudo_new_key_val("runas_limitprivs", ctx->runas.limitprivs)) == NULL)
+	    goto oom;
+    }
 
-    /* Free on exit; they are not available in the close function. */
-    sudoers_gc_add(GC_VECTOR, envp);
-    sudoers_gc_add(GC_VECTOR, command_info);
+    /* Set command start time (monotonic) for the first accepted command. */
+    if (accepted && !ISSET(ctx->mode, MODE_POLICY_INTERCEPTED)) {
+	if (sudo_gettime_awake(&ctx->start_time) == -1) {
+	    sudo_warn("%s", U_("unable to get time of day"));
+	    goto bad;
+	}
+    }
 
     /* Fill in exec environment info. */
     *(exec_args->argv) = argv;
     *(exec_args->envp) = envp;
     *(exec_args->info) = command_info;
+
+    /* Free command_info on exit. */
+    sudoers_gc_add(GC_VECTOR, command_info);
 
     debug_return_bool(true);
 
@@ -882,10 +1075,26 @@ oom:
 bad:
     free(audit_msg);
     audit_msg = NULL;
-    while (info_len--)
-	free(command_info[info_len]);
+    while (info_len)
+	free(command_info[--info_len]);
     free(command_info);
+    command_info = NULL;
     debug_return_bool(false);
+}
+
+bool
+sudoers_tty_present(struct sudoers_context *ctx)
+{
+    debug_decl(sudoers_tty_present, SUDOERS_DEBUG_PLUGIN);
+    
+    if (ctx->user.tcpgid == 0 && ctx->user.ttypath == NULL) {
+	/* No job control or terminal, check /dev/tty. */
+	int fd = open(_PATH_TTY, O_RDWR);
+	if (fd == -1)
+	    debug_return_bool(false);
+	close(fd);
+    }
+    debug_return_bool(true);
 }
 
 static int
@@ -904,6 +1113,8 @@ sudoers_policy_open(unsigned int version, sudo_conv_t conversation,
     sudo_version = version;
     sudo_conv = conversation;
     sudo_printf = plugin_printf;
+    if (sudoers_policy.event_alloc != NULL)
+	plugin_event_alloc = sudoers_policy.event_alloc;
 
     /* Plugin args are only specified for API version 1.2 and higher. */
     if (sudo_version < SUDO_API_MKVERSION(1, 2))
@@ -929,58 +1140,45 @@ sudoers_policy_open(unsigned int version, sudo_conv_t conversation,
     info.settings = settings;
     info.user_info = user_info;
     info.plugin_args = args;
-    ret = sudoers_init(&info, envp);
+    ret = sudoers_init(&info, log_parse_error, envp);
 
     /* The audit functions set audit_msg on failure. */
     if (ret != 1 && audit_msg != NULL) {
 	if (sudo_version >= SUDO_API_MKVERSION(1, 15))
 	    *errstr = audit_msg;
     }
+
     debug_return_int(ret);
 }
 
 static void
 sudoers_policy_close(int exit_status, int error_code)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     debug_decl(sudoers_policy_close, SUDOERS_DEBUG_PLUGIN);
 
     if (session_opened) {
 	/* Close the session we opened in sudoers_policy_init_session(). */
-	(void)sudo_auth_end_session(runas_pw);
+	(void)sudo_auth_end_session();
 
-	/* We do not currently log the exit status. */
 	if (error_code) {
 	    errno = error_code;
-	    sudo_warn(U_("unable to execute %s"), safe_cmnd);
+	    sudo_warn(U_("unable to execute %s"), ctx->runas.cmnd);
+	} else {
+	    log_exit_status(ctx, exit_status);
 	}
     }
 
     /* Deregister the callback for sudo_fatal()/sudo_fatalx(). */
     sudo_fatal_callback_deregister(sudoers_cleanup);
 
-    /* Free stashed copy of the environment. */
-    (void)env_init(NULL);
+    /* Free sudoers sources, ctx->user.and passwd/group caches. */
+    sudoers_cleanup();
 
-    /* Free remaining references to password and group entries. */
-    /* XXX - move cleanup to function in sudoers.c */
-    if (sudo_user.pw != NULL) {
-	sudo_pw_delref(sudo_user.pw);
-	sudo_user.pw = NULL;
-    }
-    if (runas_pw != NULL) {
-	sudo_pw_delref(runas_pw);
-	runas_pw = NULL;
-    }
-    if (runas_gr != NULL) {
-	sudo_gr_delref(runas_gr);
-	runas_gr = NULL;
-    }
-    if (user_gid_list != NULL) {
-	sudo_gidlist_delref(user_gid_list);
-	user_gid_list = NULL;
-    }
-    free(user_gids);
-    user_gids = NULL;
+    /* command_info was freed by the g/c code. */
+    command_info = NULL;
+
+    /* Free error message passed back to front-end, if any. */
     free(audit_msg);
     audit_msg = NULL;
 
@@ -997,6 +1195,7 @@ static int
 sudoers_policy_init_session(struct passwd *pwd, char **user_env[],
     const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     int ret;
     debug_decl(sudoers_policy_init_session, SUDOERS_DEBUG_PLUGIN);
 
@@ -1004,7 +1203,7 @@ sudoers_policy_init_session(struct passwd *pwd, char **user_env[],
     if (sudo_version < SUDO_API_MKVERSION(1, 2))
 	user_env = NULL;
 
-    ret = sudo_auth_begin_session(pwd, user_env);
+    ret = sudo_auth_begin_session(ctx, pwd, user_env);
 
     if (ret == 1) {
 	session_opened = true;
@@ -1021,24 +1220,36 @@ sudoers_policy_check(int argc, char * const argv[], char *env_add[],
     char **command_infop[], char **argv_out[], char **user_env_out[],
     const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
+    unsigned int valid_flags = RUN_VALID_FLAGS;
+    unsigned int flags = MODE_RUN;
     struct sudoers_exec_args exec_args;
     int ret;
     debug_decl(sudoers_policy_check, SUDOERS_DEBUG_PLUGIN);
 
-    if (!ISSET(sudo_mode, MODE_EDIT))
-	SET(sudo_mode, MODE_RUN);
+    if (ISSET(ctx->mode, MODE_EDIT)) {
+	valid_flags = EDIT_VALID_FLAGS;
+	flags = 0;
+    }
+    if (!sudoers_set_mode(flags, valid_flags)) {
+	sudo_warnx(U_("%s: invalid mode flags from sudo front end: 0x%x"),
+	    __func__, ctx->mode);
+	debug_return_int(-1);
+    }
 
     exec_args.argv = argv_out;
     exec_args.envp = user_env_out;
     exec_args.info = command_infop;
 
-    ret = sudoers_policy_main(argc, argv, 0, env_add, false, &exec_args);
+    ret = sudoers_check_cmnd(argc, argv, env_add, &exec_args);
+#ifndef NO_LEAKS
     if (ret == true && sudo_version >= SUDO_API_MKVERSION(1, 3)) {
 	/* Unset close function if we don't need it to avoid extra process. */
-	if (!def_log_input && !def_log_output && !def_use_pty &&
-	    !sudo_auth_needs_end_session())
+	if (!iolog_enabled && !def_use_pty && !def_log_exit_status &&
+		SLIST_EMPTY(&def_log_servers) && !sudo_auth_needs_end_session())
 	    sudoers_policy.close = NULL;
     }
+#endif
 
     /* The audit functions set audit_msg on failure. */
     if (ret != 1 && audit_msg != NULL) {
@@ -1051,13 +1262,17 @@ sudoers_policy_check(int argc, char * const argv[], char *env_add[],
 static int
 sudoers_policy_validate(const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     int ret;
     debug_decl(sudoers_policy_validate, SUDOERS_DEBUG_PLUGIN);
 
-    user_cmnd = "validate";
-    SET(sudo_mode, MODE_VALIDATE);
+    if (!sudoers_set_mode(MODE_VALIDATE, VALIDATE_VALID_FLAGS)) {
+	sudo_warnx(U_("%s: invalid mode flags from sudo front end: 0x%x"),
+	    __func__, ctx->mode);
+	debug_return_int(-1);
+    }
 
-    ret = sudoers_policy_main(0, NULL, I_VERIFYPW, NULL, false, NULL);
+    ret = sudoers_validate_user();
 
     /* The audit functions set audit_msg on failure. */
     if (ret != 1 && audit_msg != NULL) {
@@ -1070,12 +1285,15 @@ sudoers_policy_validate(const char **errstr)
 static void
 sudoers_policy_invalidate(int unlinkit)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     debug_decl(sudoers_policy_invalidate, SUDOERS_DEBUG_PLUGIN);
 
-    user_cmnd = "kill";
-    /* XXX - plugin API should support a return value for fatal errors. */
-    timestamp_remove(unlinkit);
-    sudoers_cleanup();
+    if (!sudoers_set_mode(MODE_INVALIDATE, INVALIDATE_VALID_FLAGS)) {
+	sudo_warnx(U_("%s: invalid mode flags from sudo front end: 0x%x"),
+	    __func__, ctx->mode);
+    } else {
+	timestamp_remove(ctx, unlinkit);
+    }
 
     debug_return;
 }
@@ -1084,26 +1302,17 @@ static int
 sudoers_policy_list(int argc, char * const argv[], int verbose,
     const char *list_user, const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     int ret;
     debug_decl(sudoers_policy_list, SUDOERS_DEBUG_PLUGIN);
 
-    user_cmnd = "list";
-    if (argc)
-	SET(sudo_mode, MODE_CHECK);
-    else
-	SET(sudo_mode, MODE_LIST);
-    if (list_user) {
-	list_pw = sudo_getpwnam(list_user);
-	if (list_pw == NULL) {
-	    sudo_warnx(U_("unknown user: %s"), list_user);
-	    debug_return_int(-1);
-	}
+    if (!sudoers_set_mode(argc ? MODE_CHECK : MODE_LIST, LIST_VALID_FLAGS)) {
+	sudo_warnx(U_("%s: invalid mode flags from sudo front end: 0x%x"),
+	    __func__, ctx->mode);
+	debug_return_int(-1);
     }
-    ret = sudoers_policy_main(argc, argv, I_LISTPW, NULL, verbose, NULL);
-    if (list_user) {
-	sudo_pw_delref(list_pw);
-	list_pw = NULL;
-    }
+
+    ret = sudoers_list(argc, argv, list_user, verbose);
 
     /* The audit functions set audit_msg on failure. */
     if (ret != 1 && audit_msg != NULL) {
@@ -1116,6 +1325,9 @@ sudoers_policy_list(int argc, char * const argv[], int verbose,
 static int
 sudoers_policy_version(int verbose)
 {
+#ifdef HAVE_LDAP
+    const struct sudoers_context *ctx = sudoers_get_context();
+#endif
     debug_decl(sudoers_policy_version, SUDOERS_DEBUG_PLUGIN);
 
     sudo_printf(SUDO_CONV_INFO_MSG, _("Sudoers policy plugin version %s\n"),
@@ -1124,13 +1336,15 @@ sudoers_policy_version(int verbose)
 	SUDOERS_GRAMMAR_VERSION);
 
     if (verbose) {
-	sudo_printf(SUDO_CONV_INFO_MSG, _("\nSudoers path: %s\n"), sudoers_file);
+	sudo_printf(SUDO_CONV_INFO_MSG, _("\nSudoers path: %s\n"), path_sudoers);
 #ifdef HAVE_LDAP
 # ifdef _PATH_NSSWITCH_CONF
 	sudo_printf(SUDO_CONV_INFO_MSG, _("nsswitch path: %s\n"), _PATH_NSSWITCH_CONF);
 # endif
-	sudo_printf(SUDO_CONV_INFO_MSG, _("ldap.conf path: %s\n"), path_ldap_conf);
-	sudo_printf(SUDO_CONV_INFO_MSG, _("ldap.secret path: %s\n"), path_ldap_secret);
+	if (ctx->settings.ldap_conf != NULL)
+	    sudo_printf(SUDO_CONV_INFO_MSG, _("ldap.conf path: %s\n"), ctx->settings.ldap_conf);
+	if (ctx->settings.ldap_secret != NULL)
+	    sudo_printf(SUDO_CONV_INFO_MSG, _("ldap.secret path: %s\n"), ctx->settings.ldap_secret);
 #endif
 	dump_auth_methods();
 	dump_defaults();
@@ -1144,10 +1358,10 @@ sudoers_policy_version(int verbose)
 }
 
 static struct sudo_hook sudoers_hooks[] = {
-    { SUDO_HOOK_VERSION, SUDO_HOOK_SETENV, sudoers_hook_setenv, NULL },
-    { SUDO_HOOK_VERSION, SUDO_HOOK_UNSETENV, sudoers_hook_unsetenv, NULL },
-    { SUDO_HOOK_VERSION, SUDO_HOOK_GETENV, sudoers_hook_getenv, NULL },
-    { SUDO_HOOK_VERSION, SUDO_HOOK_PUTENV, sudoers_hook_putenv, NULL },
+    { SUDO_HOOK_VERSION, SUDO_HOOK_SETENV, (sudo_hook_fn_t)sudoers_hook_setenv, NULL },
+    { SUDO_HOOK_VERSION, SUDO_HOOK_UNSETENV, (sudo_hook_fn_t)sudoers_hook_unsetenv, NULL },
+    { SUDO_HOOK_VERSION, SUDO_HOOK_GETENV, (sudo_hook_fn_t)sudoers_hook_getenv, NULL },
+    { SUDO_HOOK_VERSION, SUDO_HOOK_PUTENV, (sudo_hook_fn_t)sudoers_hook_putenv, NULL },
     { 0, 0, NULL, NULL }
 };
 
@@ -1170,6 +1384,24 @@ sudoers_policy_register_hooks(int version, int (*register_hook)(struct sudo_hook
     }
 }
 
+/*
+ * De-register environment function hooks.
+ */
+static void
+sudoers_policy_deregister_hooks(int version, int (*deregister_hook)(struct sudo_hook *hook))
+{
+    struct sudo_hook *hook;
+
+    for (hook = sudoers_hooks; hook->hook_fn != NULL; hook++) {
+	if (deregister_hook(hook) != 0) {
+	    sudo_warn_nodebug(
+		U_("unable to deregister hook of type %d (version %d.%d)"),
+		hook->hook_type, SUDO_API_VERSION_GET_MAJOR(hook->hook_version),
+		SUDO_API_VERSION_GET_MINOR(hook->hook_version));
+	}
+    }
+}
+
 sudo_dso_public struct policy_plugin sudoers_policy = {
     SUDO_POLICY_PLUGIN,
     SUDO_API_VERSION,
@@ -1182,5 +1414,6 @@ sudo_dso_public struct policy_plugin sudoers_policy = {
     sudoers_policy_invalidate,
     sudoers_policy_init_session,
     sudoers_policy_register_hooks,
+    sudoers_policy_deregister_hooks,
     NULL /* event_alloc() filled in by sudo */
 };

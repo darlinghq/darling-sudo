@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: ISC
  *
- * Copyright (c) 2019-2020 Todd C. Miller <Todd.Miller@sudo.ws>
+ * Copyright (c) 2019-2023 Todd C. Miller <Todd.Miller@sudo.ws>
  *
  * Permission to use, copy, modify, and distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -16,7 +16,12 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-#include "config.h"
+/*
+ * This is an open source non-commercial project. Dear PVS-Studio, please check it.
+ * PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
+ */
+
+#include <config.h>
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -33,7 +38,7 @@
 #ifdef HAVE_STDBOOL_H
 # include <stdbool.h>
 #else
-# include "compat/stdbool.h"
+# include <compat/stdbool.h>
 #endif /* HAVE_STDBOOL_H */
 #if defined(HAVE_STDINT_H)
 # include <stdint.h>
@@ -46,32 +51,26 @@
 #include <time.h>
 #include <unistd.h>
 #ifndef HAVE_GETADDRINFO
-# include "compat/getaddrinfo.h"
+# include <compat/getaddrinfo.h>
 #endif
 #ifdef HAVE_GETOPT_LONG
 # include <getopt.h>
 # else
-# include "compat/getopt.h"
+# include <compat/getopt.h>
 #endif /* HAVE_GETOPT_LONG */
 
-#if defined(HAVE_OPENSSL)
-# include <openssl/ssl.h>
-# include <openssl/err.h>
-#endif
+#include <sudo_compat.h>
+#include <sudo_conf.h>
+#include <sudo_debug.h>
+#include <sudo_event.h>
+#include <sudo_eventlog.h>
+#include <sudo_fatal.h>
+#include <sudo_gettext.h>
+#include <sudo_iolog.h>
+#include <sudo_util.h>
 
-#include "sudo_compat.h"
-#include "sudo_conf.h"
-#include "sudo_debug.h"
-#include "sudo_event.h"
-#include "sudo_eventlog.h"
-#include "sudo_fatal.h"
-#include "sudo_gettext.h"
-#include "sudo_iolog.h"
-#include "sudo_util.h"
-
-#include "hostcheck.h"
-#include "log_server.pb-c.h"
 #include "sendlog.h"
+#include <hostcheck.h>
 
 #if defined(HAVE_OPENSSL)
 # define TLS_HANDSHAKE_TIMEO_SEC 10
@@ -80,12 +79,7 @@
 TAILQ_HEAD(connection_list, client_closure);
 static struct connection_list connections = TAILQ_HEAD_INITIALIZER(connections);
 
-static const char *server_name = "localhost";
-#if defined(HAVE_STRUCT_IN6_ADDR)
-static char server_ip[INET6_ADDRSTRLEN];
-#else
-static char server_ip[INET_ADDRSTRLEN];
-#endif
+static struct peer_info server_info = { "localhost" };
 static char *iolog_dir;
 static bool testrun = false;
 static int nr_of_conns = 1;
@@ -104,42 +98,65 @@ static void client_msg_cb(int fd, int what, void *v);
 static void server_msg_cb(int fd, int what, void *v);
 
 static void
-usage(bool fatal)
+display_usage(FILE *fp)
 {
 #if defined(HAVE_OPENSSL)
-    fprintf(stderr, "usage: %s [-AnV] [-b ca_bundle] [-c cert_file] [-h host] "
+    fprintf(fp, "usage: %s [-AnV] [-b ca_bundle] [-c cert_file] [-h host] "
 	"[-i iolog-id] [-k key_file] [-p port] "
 #else
-    fprintf(stderr, "usage: %s [-AnV] [-h host] [-i iolog-id] [-p port] "
+    fprintf(fp, "usage: %s [-AnV] [-h host] [-i iolog-id] [-p port] "
 #endif
-	"[-r restart-point] [-R reject-reason] [-t number] /path/to/iolog\n",
+	"[-r restart-point] [-R reject-reason] [-s stop-point] [-t number] /path/to/iolog\n",
         getprogname());
-    if (fatal)
-	exit(EXIT_FAILURE);
 }
 
-static void
+sudo_noreturn static void
+usage(void)
+{
+    display_usage(stderr);
+    exit(EXIT_FAILURE);
+}
+
+sudo_noreturn static void
 help(void)
 {
-    (void)printf(_("%s - send sudo I/O log to remote server\n\n"),
-	getprogname());
-    usage(false);
-    (void)puts(_("\nOptions:\n"
-	"      --help               display help message and exit\n"
-	"  -A, --accept             only send an accept event (no I/O)\n"
-	"  -h, --host               host to send logs to\n"
-	"  -i, --iolog_id           remote ID of I/O log to be resumed\n"
-	"  -p, --port               port to use when connecting to host\n"
-	"  -r, --restart            restart previous I/O log transfer\n"
-	"  -R, --reject             reject the command with the given reason\n"
+    printf("%s - %s\n\n", getprogname(),
+	_("send sudo I/O log to remote server"));
+    display_usage(stdout);
+    printf("\n%s\n", _("Options:"));
+    printf("      --help            %s\n",
+	_("display help message and exit"));
+    printf("  -A, --accept          %s\n",
+	_("only send an accept event (no I/O)"));
 #if defined(HAVE_OPENSSL)
-	"  -b, --ca-bundle          certificate bundle file to verify server's cert against\n"
-	"  -c, --cert               certificate file for TLS handshake\n"
-	"  -k, --key                private key file\n"
-	"  -n, --no-verify          do not verify server certificate\n"
+    printf("  -b, --ca-bundle       %s\n",
+	_("certificate bundle file to verify server's cert against"));
+    printf("  -c, --cert            %s\n",
+	_("certificate file for TLS handshake"));
 #endif
-	"  -t, --test               test audit server by sending selected I/O log n times in parallel\n"
-	"  -V, --version            display version information and exit\n"));
+    printf("  -h, --host            %s\n",
+	_("host to send logs to"));
+    printf("  -i, --iolog_id        %s\n",
+	_("remote ID of I/O log to be resumed"));
+#if defined(HAVE_OPENSSL)
+    printf("  -k, --key             %s\n",
+	_("private key file"));
+    printf("  -n, --no-verify       %s\n",
+	_("do not verify server certificate"));
+#endif
+    printf("  -p, --port            %s\n",
+	_("port to use when connecting to host"));
+    printf("  -r, --restart         %s\n",
+	_("restart previous I/O log transfer"));
+    printf("  -R, --reject          %s\n",
+	_("reject the command with the given reason"));
+    printf("  -s, --stop-after        %s\n",
+	_("stop transfer after reaching this time"));
+    printf("  -t, --test            %s\n",
+	_("test audit server by sending selected I/O log n times in parallel"));
+    printf("  -V, --version         %s\n",
+	_("display version information and exit"));
+    putchar('\n');
     exit(EXIT_SUCCESS);
 }
 
@@ -149,7 +166,7 @@ help(void)
  * Returns open socket or -1 on error.
  */
 static int
-connect_server(const char *host, const char *port)
+connect_server(struct peer_info *server, const char *port)
 {
     struct addrinfo hints, *res, *res0;
     const char *addr, *cause = "getaddrinfo";
@@ -159,9 +176,9 @@ connect_server(const char *host, const char *port)
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    error = getaddrinfo(host, port, &hints, &res0);
+    error = getaddrinfo(server->name, port, &hints, &res0);
     if (error != 0) {
-	sudo_warnx(U_("unable to look up %s:%s: %s"), host, port,
+	sudo_warnx(U_("unable to look up %s:%s: %s"), server->name, port,
 	    gai_strerror(error));
 	debug_return_int(-1);
     }
@@ -181,7 +198,7 @@ connect_server(const char *host, const char *port)
 	    sock = -1;
 	    continue;
 	}
-	if (*server_ip == '\0') {
+	if (server->ipaddr[0] == '\0') {
 	    switch (res->ai_family) {
 	    case AF_INET:
 		addr = (char *)&((struct sockaddr_in *)res->ai_addr)->sin_addr;
@@ -197,8 +214,8 @@ connect_server(const char *host, const char *port)
 		sock = -1;
 		continue;
 	    }
-	    if (inet_ntop(res->ai_family, addr, server_ip,
-		    sizeof(server_ip)) == NULL) {
+	    if (inet_ntop(res->ai_family, addr, server->ipaddr,
+		    sizeof(server->ipaddr)) == NULL) {
 		sudo_warnx("%s", U_("unable to get server IP addr"));
 	    }
 	}
@@ -223,6 +240,38 @@ connect_server(const char *host, const char *port)
 }
 
 /*
+ * Get a buffer from the free list if possible, else allocate a new one.
+ */
+static struct connection_buffer *
+get_free_buf(size_t len, struct client_closure *closure)
+{
+    struct connection_buffer *buf;
+    debug_decl(get_free_buf, SUDO_DEBUG_UTIL);
+
+    buf = TAILQ_FIRST(&closure->free_bufs);
+    if (buf != NULL) {
+        TAILQ_REMOVE(&closure->free_bufs, buf, entries);
+    } else {
+        if ((buf = calloc(1, sizeof(*buf))) == NULL) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    debug_return_ptr(NULL);
+	}
+    }
+
+    if (len > buf->size) {
+	free(buf->data);
+	buf->size = sudo_pow2_roundup(len);
+	if (buf->size < len || (buf->data = malloc(buf->size)) == NULL) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    free(buf);
+	    buf = NULL;
+	}
+    }
+
+    debug_return_ptr(buf);
+}
+
+/*
  * Read the next I/O buffer as described by closure->timing.
  */
 static bool
@@ -241,18 +290,27 @@ read_io_buf(struct client_closure *closure)
 
     /* Expand buf as needed. */
     if (timing->u.nbytes > closure->bufsize) {
-	free(closure->buf);
-	closure->bufsize = sudo_pow2_roundup(timing->u.nbytes);
-	if ((closure->buf = malloc(closure->bufsize)) == NULL) {
-	    sudo_warn(NULL);
+	const size_t new_size = sudo_pow2_roundup(timing->u.nbytes);
+	if (new_size < timing->u.nbytes) {
+	    /* overflow */
+	    errno = ENOMEM;
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 	    timing->u.nbytes = 0;
 	    debug_return_bool(false);
 	}
+	free(closure->buf);
+	if ((closure->buf = malloc(new_size)) == NULL) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    closure->bufsize = 0;
+	    timing->u.nbytes = 0;
+	    debug_return_bool(false);
+	}
+	closure->bufsize = new_size;
     }
 
-    nread = iolog_read(&closure->iolog_files[timing->event], closure->buf,
-	timing->u.nbytes, &errstr);
-    if (nread != timing->u.nbytes) {
+    nread = (size_t)iolog_read(&closure->iolog_files[timing->event],
+	closure->buf, timing->u.nbytes, &errstr);
+    if (nread == (size_t)-1) {
 	sudo_warnx(U_("unable to read %s/%s: %s"), iolog_dir,
 	    iolog_fd_to_name(timing->event), errstr);
 	debug_return_bool(false);
@@ -265,8 +323,9 @@ read_io_buf(struct client_closure *closure)
  * Returns true on success, false on failure.
  */
 static bool
-fmt_client_message(struct connection_buffer *buf, ClientMessage *msg)
+fmt_client_message(struct client_closure *closure, ClientMessage *msg)
 {
+    struct connection_buffer *buf = NULL;
     uint32_t msg_len;
     bool ret = false;
     size_t len;
@@ -281,59 +340,29 @@ fmt_client_message(struct connection_buffer *buf, ClientMessage *msg)
     msg_len = htonl((uint32_t)len);
     len += sizeof(msg_len);
 
-    /* Resize buffer as needed. */
-    if (len > buf->size) {
-	free(buf->data);
-	buf->size = sudo_pow2_roundup(len);
-	if ((buf->data = malloc(buf->size)) == NULL) {
-	    sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
-		"unable to malloc %u", buf->size);
-	    buf->size = 0;
-	    goto done;
+    if (!TAILQ_EMPTY(&closure->write_bufs)) {
+	buf = TAILQ_FIRST(&closure->write_bufs);
+	if (len > buf->size - buf->len) {
+	    /* Too small. */
+	    buf = NULL;
 	}
     }
+    if (buf == NULL) {
+	if ((buf = get_free_buf(len, closure)) == NULL) {
+	    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+	    goto done;
+	}
+	TAILQ_INSERT_TAIL(&closure->write_bufs, buf, entries);
+    }
 
-    memcpy(buf->data, &msg_len, sizeof(msg_len));
-    client_message__pack(msg, buf->data + sizeof(msg_len));
-    buf->len = len;
+    memcpy(buf->data + buf->len, &msg_len, sizeof(msg_len));
+    client_message__pack(msg, buf->data + buf->len + sizeof(msg_len));
+    buf->len += len;
+
     ret = true;
 
 done:
     debug_return_bool(ret);
-}
-
-/*
- * Split command + args into an array of strings.
- * Returns an array containing command and args, reusing space in "command".
- * Note that the returned array does not end with a terminating NULL.
- */
-static char **
-split_command(char *command, size_t *lenp)
-{
-    char *cp;
-    char **args;
-    size_t len;
-    debug_decl(split_command, SUDO_DEBUG_UTIL);
-
-    for (cp = command, len = 0;;) {
-	len++;
-	if ((cp = strchr(cp, ' ')) == NULL)
-	    break;
-	cp++;
-    }
-    args = reallocarray(NULL, len, sizeof(char *));
-    if (args == NULL)
-	debug_return_ptr(NULL);
-
-    for (cp = command, len = 0;;) {
-	args[len++] = cp;
-	if ((cp = strchr(cp, ' ')) == NULL)
-	    break;
-	*cp++ = '\0';
-    }
-
-    *lenp = len;
-    debug_return_ptr(args);
 }
 
 static bool
@@ -345,12 +374,12 @@ fmt_client_hello(struct client_closure *closure)
     debug_decl(fmt_client_hello, SUDO_DEBUG_UTIL);
 
     sudo_debug_printf(SUDO_DEBUG_INFO, "%s: sending ClientHello", __func__);
-    hello_msg.client_id = "Sudo Sendlog " PACKAGE_VERSION;
+    hello_msg.client_id = (char *)"Sudo Sendlog " PACKAGE_VERSION;
 
     /* Schedule ClientMessage */
     client_msg.u.hello_msg = &hello_msg;
     client_msg.type_case = CLIENT_MESSAGE__TYPE_HELLO_MSG;
-    ret = fmt_client_message(&closure->write_buf, &client_msg);
+    ret = fmt_client_message(closure, &client_msg);
     if (ret) {
 	if (sudo_ev_add(closure->evbase, closure->read_ev, NULL, false) == -1)
 	    ret = false;
@@ -361,14 +390,23 @@ fmt_client_hello(struct client_closure *closure)
     debug_return_bool(ret);
 }
 
+#if defined(HAVE_OPENSSL)
+/* Wrapper for fmt_client_hello() called via tls_connect_cb() */
+static bool
+tls_start_fn(struct tls_client_closure *tls_client)
+{
+    return fmt_client_hello(tls_client->parent_closure);
+}
+#endif /* HAVE_OPENSSL */
+
 static void
 free_info_messages(InfoMessage **info_msgs, size_t n_info_msgs)
 {
     debug_decl(free_info_messages, SUDO_DEBUG_UTIL);
 
     if (info_msgs != NULL) {
-	while (n_info_msgs-- > 0) {
-	    if (info_msgs[n_info_msgs]->value_case == INFO_MESSAGE__VALUE_STRLISTVAL) {
+	while (n_info_msgs) {
+	    if (info_msgs[--n_info_msgs]->value_case == INFO_MESSAGE__VALUE_STRLISTVAL) {
 		/* Only strlistval was dynamically allocated */
 		free(info_msgs[n_info_msgs]->u.strlistval->strings);
 		free(info_msgs[n_info_msgs]->u.strlistval);
@@ -381,26 +419,162 @@ free_info_messages(InfoMessage **info_msgs, size_t n_info_msgs)
     debug_return;
 }
 
+/*
+ * Convert a NULL-terminated string vector (argv, envp) to a
+ * StringList with an associated size.
+ * Performs a shallow copy of the strings (copies pointers).
+ */
+static InfoMessage__StringList *
+vec_to_stringlist(char * const *vec)
+{
+    InfoMessage__StringList *strlist;
+    size_t len;
+    debug_decl(vec_to_stringlist, SUDO_DEBUG_UTIL);
+
+    strlist = malloc(sizeof(*strlist));
+    if (strlist == NULL)
+	goto done;
+    info_message__string_list__init(strlist);
+
+    /* Convert vec into a StringList. */
+    for (len = 0; vec[len] != NULL; len++) {
+	continue;
+    }
+    strlist->strings = reallocarray(NULL, len, sizeof(char *));
+    if (strlist->strings == NULL) {
+	free(strlist);
+	strlist = NULL;
+	goto done;
+    }
+    strlist->n_strings = len;
+    for (len = 0; vec[len] != NULL; len++) {
+	strlist->strings[len] = vec[len];
+    }
+
+done:
+    debug_return_ptr(strlist);
+}
+
+/*
+ * Split command + args separated by whitespace into a StringList.
+ * Returns a StringList containing command and args, reusing the contents
+ * of "command", which is modified.
+ */
+static InfoMessage__StringList *
+command_to_stringlist(char *command)
+{
+    InfoMessage__StringList *strlist;
+    char *cp;
+    size_t len;
+    debug_decl(command_to_stringlist, SUDO_DEBUG_UTIL);
+
+    strlist = malloc(sizeof(*strlist));
+    if (strlist == NULL)
+	debug_return_ptr(NULL);
+    info_message__string_list__init(strlist);
+
+    for (cp = command, len = 0;;) {
+	len++;
+	if ((cp = strchr(cp, ' ')) == NULL)
+	    break;
+	cp++;
+    }
+    strlist->strings = reallocarray(NULL, len, sizeof(char *));
+    if (strlist->strings == NULL) {
+	free(strlist);
+	debug_return_ptr(NULL);
+    }
+    strlist->n_strings = len;
+
+    for (cp = command, len = 0;;) {
+	strlist->strings[len++] = cp;
+	if ((cp = strchr(cp, ' ')) == NULL)
+	    break;
+	*cp++ = '\0';
+    }
+
+    debug_return_ptr(strlist);
+}
+
+/*
+ * Build runargv StringList using either argv or command in evlog.
+ * Truncated command in evlog after first space as a side effect.
+ */
+static InfoMessage__StringList *
+fmt_runargv(const struct eventlog *evlog)
+{
+    InfoMessage__StringList *runargv;
+    debug_decl(fmt_runargv, SUDO_DEBUG_UTIL);
+
+    /* We may have runargv from the log.json file. */
+    if (evlog->runargv != NULL && evlog->runargv[0] != NULL) {
+	/* Convert evlog->runargv into a StringList. */
+	runargv = vec_to_stringlist(evlog->runargv);
+	if (runargv != NULL) {
+	    /* Make sure command doesn't include arguments. */
+	    char *cp = strchr(evlog->command, ' ');
+	    if (cp != NULL)
+		*cp = '\0';
+	}
+    } else {
+	/* No log.json file, split command into a StringList. */
+	runargv = command_to_stringlist(evlog->command);
+    }
+
+    debug_return_ptr(runargv);
+}
+
+/*
+ * Build runenv StringList from env in evlog, if present.
+ */
+static InfoMessage__StringList *
+fmt_runenv(const struct eventlog *evlog)
+{
+    debug_decl(fmt_runenv, SUDO_DEBUG_UTIL);
+
+    /* Only present in log.json. */
+    if (evlog->runenv == NULL || evlog->runenv[0] == NULL)
+	debug_return_ptr(NULL);
+
+    debug_return_ptr(vec_to_stringlist(evlog->runenv));
+}
+
+/*
+ * Build submitenv StringList from env in evlog, if present.
+ */
+static InfoMessage__StringList *
+fmt_submitenv(const struct eventlog *evlog)
+{
+    debug_decl(fmt_submitenv, SUDO_DEBUG_UTIL);
+
+    /* Only present in log.json. */
+    if (evlog->submitenv == NULL || evlog->submitenv[0] == NULL)
+	debug_return_ptr(NULL);
+
+    debug_return_ptr(vec_to_stringlist(evlog->submitenv));
+}
+
 static InfoMessage **
 fmt_info_messages(const struct eventlog *evlog, char *hostname,
     size_t *n_info_msgs)
 {
     InfoMessage **info_msgs = NULL;
     InfoMessage__StringList *runargv = NULL;
+    InfoMessage__StringList *runenv = NULL;
+    InfoMessage__StringList *submitenv = NULL;
     size_t info_msgs_size, n = 0;
     debug_decl(fmt_info_messages, SUDO_DEBUG_UTIL);
 
-    /* Split command into a StringList. */
-    runargv = malloc(sizeof(*runargv));
+    runargv = fmt_runargv(evlog);
     if (runargv == NULL)
-        goto oom;
-    info_message__string_list__init(runargv);
-    runargv->strings = split_command(evlog->command, &runargv->n_strings);
-    if (runargv->strings == NULL)
 	goto oom;
 
+    /* runenv and submitenv are only present in log.json */
+    runenv = fmt_runenv(evlog);
+    submitenv = fmt_submitenv(evlog);
+
     /* The sudo I/O log info file has limited info. */
-    info_msgs_size = 10;
+    info_msgs_size = 15;
     info_msgs = calloc(info_msgs_size, sizeof(InfoMessage *));
     if (info_msgs == NULL)
 	goto oom;
@@ -411,60 +585,57 @@ fmt_info_messages(const struct eventlog *evlog, char *hostname,
 	info_message__init(info_msgs[n]);
     }
 
+#define fill_str(_n, _v) do { \
+    info_msgs[n]->key = (char *)(_n); \
+    info_msgs[n]->u.strval = (_v); \
+    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRVAL; \
+    n++; \
+} while (0)
+
+#define fill_strlist(_n, _v) do { \
+    info_msgs[n]->key = (char *)(_n); \
+    info_msgs[n]->u.strlistval = (_v); \
+    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRLISTVAL; \
+    n++; \
+} while (0)
+
+#define fill_num(_n, _v) do { \
+    info_msgs[n]->key = (char *)(_n); \
+    info_msgs[n]->u.numval = (_v); \
+    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_NUMVAL; \
+    n++; \
+} while (0)
+
     /* Fill in info_msgs */
     n = 0;
-    info_msgs[n]->key = "command";
-    info_msgs[n]->u.strval = evlog->command;
-    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRVAL;
-    n++;
-
-    info_msgs[n]->key = "columns";
-    info_msgs[n]->u.numval = evlog->columns;
-    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_NUMVAL;
-    n++;
-
-    info_msgs[n]->key = "lines";
-    info_msgs[n]->u.numval = evlog->lines;
-    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_NUMVAL;
-    n++;
-
-    info_msgs[n]->key = "runargv";
-    info_msgs[n]->u.strlistval = runargv;
-    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRLISTVAL;
+    fill_num("columns", evlog->columns);
+    fill_str("command", evlog->command);
+    fill_num("lines", evlog->lines);
+    fill_strlist("runargv", runargv);
     runargv = NULL;
-    n++;
-
-    if (evlog->rungroup != NULL) {
-	info_msgs[n]->key = "rungroup";
-	info_msgs[n]->u.strval = evlog->rungroup;
-	info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRVAL;
-	n++;
+    if (submitenv != NULL) {
+	fill_strlist("submitenv", submitenv);
+	submitenv = NULL;
     }
-
-    info_msgs[n]->key = "runuser";
-    info_msgs[n]->u.strval = evlog->runuser;
-    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRVAL;
-    n++;
-
-    info_msgs[n]->key = "submitcwd";
-    info_msgs[n]->u.strval = evlog->cwd;
-    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRVAL;
-    n++;
-
-    info_msgs[n]->key = "submithost";
-    info_msgs[n]->u.strval = hostname;
-    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRVAL;
-    n++;
-
-    info_msgs[n]->key = "submituser";
-    info_msgs[n]->u.strval = evlog->submituser;
-    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRVAL;
-    n++;
-
-    info_msgs[n]->key = "ttyname";
-    info_msgs[n]->u.strval = evlog->ttyname;
-    info_msgs[n]->value_case = INFO_MESSAGE__VALUE_STRVAL;
-    n++;
+    if (runenv != NULL) {
+	fill_strlist("runenv", runenv);
+	runenv = NULL;
+    }
+    if (evlog->rungid != (gid_t)-1) {
+	fill_num("rungid", evlog->rungid);
+    }
+    if (evlog->rungroup != NULL) {
+	fill_str("rungroup", evlog->rungroup);
+    }
+    if (evlog->runuid != (uid_t)-1) {
+	fill_num("runuid", evlog->runuid);
+    }
+    fill_str("runuser", evlog->runuser);
+    fill_str("source", evlog->source);
+    fill_str("submitcwd", evlog->cwd);
+    fill_str("submithost", hostname);
+    fill_str("submituser", evlog->submituser);
+    fill_str("ttyname", evlog->ttyname);
 
     /* Update n_info_msgs. */
     *n_info_msgs = n;
@@ -482,6 +653,14 @@ oom:
     if (runargv != NULL) {
         free(runargv->strings);
         free(runargv);
+    }
+    if (runenv != NULL) {
+        free(runenv->strings);
+        free(runenv);
+    }
+    if (submitenv != NULL) {
+        free(submitenv->strings);
+        free(submitenv);
     }
     *n_info_msgs = 0;
     debug_return_ptr(NULL);
@@ -512,8 +691,8 @@ fmt_reject_message(struct client_closure *closure)
     }
 
     /* Sudo I/O logs only store start time in seconds. */
-    tv.tv_sec = closure->evlog->submit_time.tv_sec;
-    tv.tv_nsec = closure->evlog->submit_time.tv_nsec;
+    tv.tv_sec = (int64_t)closure->evlog->event_time.tv_sec;
+    tv.tv_nsec = (int32_t)closure->evlog->event_time.tv_nsec;
     reject_msg.submit_time = &tv;
 
     /* Why the command was rejected. */
@@ -533,7 +712,7 @@ fmt_reject_message(struct client_closure *closure)
     /* Schedule ClientMessage */
     client_msg.u.reject_msg = &reject_msg;
     client_msg.type_case = CLIENT_MESSAGE__TYPE_REJECT_MSG;
-    ret = fmt_client_message(&closure->write_buf, &client_msg);
+    ret = fmt_client_message(closure, &client_msg);
     if (ret) {
 	if (sudo_ev_add(closure->evbase, closure->write_ev, NULL, false) == -1)
 	    ret = false;
@@ -571,8 +750,8 @@ fmt_accept_message(struct client_closure *closure)
     }
 
     /* Sudo I/O logs only store start time in seconds. */
-    tv.tv_sec = closure->evlog->submit_time.tv_sec;
-    tv.tv_nsec = closure->evlog->submit_time.tv_nsec;
+    tv.tv_sec = (int64_t)closure->evlog->event_time.tv_sec;
+    tv.tv_nsec = (int32_t)closure->evlog->event_time.tv_nsec;
     accept_msg.submit_time = &tv;
 
     /* Client will send IoBuffer messages. */
@@ -592,7 +771,7 @@ fmt_accept_message(struct client_closure *closure)
     /* Schedule ClientMessage */
     client_msg.u.accept_msg = &accept_msg;
     client_msg.type_case = CLIENT_MESSAGE__TYPE_ACCEPT_MSG;
-    ret = fmt_client_message(&closure->write_buf, &client_msg);
+    ret = fmt_client_message(closure, &client_msg);
     if (ret) {
 	if (sudo_ev_add(closure->evbase, closure->write_ev, NULL, false) == -1)
 	    ret = false;
@@ -623,15 +802,15 @@ fmt_restart_message(struct client_closure *closure)
 	"%s: sending RestartMessage, [%lld, %ld]", __func__,
 	(long long)closure->restart.tv_sec, closure->restart.tv_nsec);
 
-    tv.tv_sec = closure->restart.tv_sec;
-    tv.tv_nsec = closure->restart.tv_nsec;
+    tv.tv_sec = (int64_t)closure->restart.tv_sec;
+    tv.tv_nsec = (int32_t)closure->restart.tv_nsec;
     restart_msg.resume_point = &tv;
     restart_msg.log_id = (char *)closure->iolog_id;
 
     /* Schedule ClientMessage */
     client_msg.u.restart_msg = &restart_msg;
     client_msg.type_case = CLIENT_MESSAGE__TYPE_RESTART_MSG;
-    ret = fmt_client_message(&closure->write_buf, &client_msg);
+    ret = fmt_client_message(closure, &client_msg);
     if (ret) {
 	if (sudo_ev_add(closure->evbase, closure->write_ev, NULL, false) == -1)
 	    ret = false;
@@ -642,7 +821,7 @@ fmt_restart_message(struct client_closure *closure)
 
 /*
  * Build and format an ExitMessage wrapped in a ClientMessage.
- * Stores the wire format message in the closure's write buffer.
+ * Stores the wire format message in the closure's write buffer list.
  * Returns true on success, false on failure.
  */
 static bool
@@ -650,24 +829,39 @@ fmt_exit_message(struct client_closure *closure)
 {
     ClientMessage client_msg = CLIENT_MESSAGE__INIT;
     ExitMessage exit_msg = EXIT_MESSAGE__INIT;
+    TimeSpec run_time = TIME_SPEC__INIT;
+    struct eventlog *evlog = closure->evlog;
     bool ret = false;
     debug_decl(fmt_exit_message, SUDO_DEBUG_UTIL);
 
-    /*
-     * We don't have enough data in a sudo I/O log to create a real
-     * exit message.  For example, the exit value and run time are
-     * not known.  This results in a zero-sized message.
-     */
-    exit_msg.exit_value = 0;
+    if (evlog->exit_value != -1)
+	exit_msg.exit_value = evlog->exit_value;
+    if (sudo_timespecisset(&evlog->run_time)) {
+	run_time.tv_sec = (int64_t)evlog->run_time.tv_sec;
+	run_time.tv_nsec = (int32_t)evlog->run_time.tv_nsec;
+	exit_msg.run_time = &run_time;
+    }
+    if (evlog->signal_name != NULL) {
+	exit_msg.signal = evlog->signal_name;
+	exit_msg.dumped_core = evlog->dumped_core;
+    }
 
-    sudo_debug_printf(SUDO_DEBUG_INFO,
-	"%s: sending ExitMessage, exit value %d",
-	__func__, exit_msg.exit_value);
+    if (evlog->signal_name != NULL) {
+	sudo_debug_printf(SUDO_DEBUG_INFO,
+	    "%s: sending ExitMessage, signal %s, run_time [%lld, %ld]",
+	    __func__, evlog->signal_name, (long long)evlog->run_time.tv_sec,
+	    evlog->run_time.tv_nsec);
+    } else {
+	sudo_debug_printf(SUDO_DEBUG_INFO,
+	    "%s: sending ExitMessage, exit value %d, run_time [%lld, %ld]",
+	    __func__, evlog->exit_value, (long long)evlog->run_time.tv_sec,
+	    evlog->run_time.tv_nsec);
+    }
 
     /* Send ClientMessage */
     client_msg.u.exit_msg = &exit_msg;
     client_msg.type_case = CLIENT_MESSAGE__TYPE_EXIT_MSG;
-    if (!fmt_client_message(&closure->write_buf, &client_msg))
+    if (!fmt_client_message(closure, &client_msg))
 	goto done;
 
     ret = true;
@@ -678,12 +872,11 @@ done:
 
 /*
  * Build and format an IoBuffer wrapped in a ClientMessage.
- * Stores the wire format message in buf.
+ * Stores the wire format message in the closure's write buffer list.
  * Returns true on success, false on failure.
  */
 static bool
-fmt_io_buf(int type, struct client_closure *closure,
-    struct connection_buffer *buf)
+fmt_io_buf(int type, struct client_closure *closure)
 {
     ClientMessage client_msg = CLIENT_MESSAGE__INIT;
     IoBuffer iobuf_msg = IO_BUFFER__INIT;
@@ -696,8 +889,8 @@ fmt_io_buf(int type, struct client_closure *closure,
 
     /* Fill in IoBuffer. */
     /* TODO: split buffer if it is too large */
-    delay.tv_sec = closure->timing.delay.tv_sec;
-    delay.tv_nsec = closure->timing.delay.tv_nsec;
+    delay.tv_sec = (int64_t)closure->timing.delay.tv_sec;
+    delay.tv_nsec = (int32_t)closure->timing.delay.tv_nsec;
     iobuf_msg.delay = &delay;
     iobuf_msg.data.data = (void *)closure->buf;
     iobuf_msg.data.len = closure->timing.u.nbytes;
@@ -709,7 +902,7 @@ fmt_io_buf(int type, struct client_closure *closure,
     /* Send ClientMessage, it doesn't matter which IoBuffer we set. */
     client_msg.u.ttyout_buf = &iobuf_msg;
     client_msg.type_case = type;
-    if (!fmt_client_message(buf, &client_msg))
+    if (!fmt_client_message(closure, &client_msg))
         goto done;
 
     ret = true;
@@ -720,11 +913,11 @@ done:
 
 /*
  * Build and format a ChangeWindowSize message wrapped in a ClientMessage.
- * Stores the wire format message in buf.
+ * Stores the wire format message in the closure's write buffer list.
  * Returns true on success, false on failure.
  */
 static bool
-fmt_winsize(struct client_closure *closure, struct connection_buffer *buf)
+fmt_winsize(struct client_closure *closure)
 {
     ClientMessage client_msg = CLIENT_MESSAGE__INIT;
     ChangeWindowSize winsize_msg = CHANGE_WINDOW_SIZE__INIT;
@@ -734,8 +927,8 @@ fmt_winsize(struct client_closure *closure, struct connection_buffer *buf)
     debug_decl(fmt_winsize, SUDO_DEBUG_UTIL);
 
     /* Fill in ChangeWindowSize message. */
-    delay.tv_sec = timing->delay.tv_sec;
-    delay.tv_nsec = timing->delay.tv_nsec;
+    delay.tv_sec = (int64_t)timing->delay.tv_sec;
+    delay.tv_nsec = (int32_t)timing->delay.tv_nsec;
     winsize_msg.delay = &delay;
     winsize_msg.rows = timing->u.winsize.lines;
     winsize_msg.cols = timing->u.winsize.cols;
@@ -746,7 +939,7 @@ fmt_winsize(struct client_closure *closure, struct connection_buffer *buf)
     /* Send ClientMessage */
     client_msg.u.winsize_event = &winsize_msg;
     client_msg.type_case = CLIENT_MESSAGE__TYPE_WINSIZE_EVENT;
-    if (!fmt_client_message(buf, &client_msg))
+    if (!fmt_client_message(closure, &client_msg))
         goto done;
 
     ret = true;
@@ -757,11 +950,11 @@ done:
 
 /*
  * Build and format a CommandSuspend message wrapped in a ClientMessage.
- * Stores the wire format message in buf.
+ * Stores the wire format message in the closure's write buffer list.
  * Returns true on success, false on failure.
  */
 static bool
-fmt_suspend(struct client_closure *closure, struct connection_buffer *buf)
+fmt_suspend(struct client_closure *closure)
 {
     ClientMessage client_msg = CLIENT_MESSAGE__INIT;
     CommandSuspend suspend_msg = COMMAND_SUSPEND__INIT;
@@ -771,8 +964,8 @@ fmt_suspend(struct client_closure *closure, struct connection_buffer *buf)
     debug_decl(fmt_suspend, SUDO_DEBUG_UTIL);
 
     /* Fill in CommandSuspend message. */
-    delay.tv_sec = timing->delay.tv_sec;
-    delay.tv_nsec = timing->delay.tv_nsec;
+    delay.tv_sec = (int64_t)timing->delay.tv_sec;
+    delay.tv_nsec = (int32_t)timing->delay.tv_nsec;
     suspend_msg.delay = &delay;
     if (sig2str(timing->u.signo, closure->buf) == -1)
 	goto done;
@@ -784,7 +977,7 @@ fmt_suspend(struct client_closure *closure, struct connection_buffer *buf)
     /* Send ClientMessage */
     client_msg.u.suspend_event = &suspend_msg;
     client_msg.type_case = CLIENT_MESSAGE__TYPE_SUSPEND_EVENT;
-    if (!fmt_client_message(buf, &client_msg))
+    if (!fmt_client_message(closure, &client_msg))
         goto done;
 
     ret = true;
@@ -795,72 +988,84 @@ done:
 
 /*
  * Read the next entry for the I/O log timing file and format a ClientMessage.
- * Stores the wire format message in the closure's write buffer.
+ * Stores the wire format message in the closure's write buffer list.
  * Returns true on success, false on failure.
  */ 
 static bool
 fmt_next_iolog(struct client_closure *closure)
 {
     struct timing_closure *timing = &closure->timing;
-    struct connection_buffer *buf = &closure->write_buf;
     bool ret = false;
     debug_decl(fmt_next_iolog, SUDO_DEBUG_UTIL);
 
-    if (buf->len != 0) {
-	sudo_warnx(U_("%s: write buffer already in use"), __func__);
-	debug_return_bool(false);
-    }
+    for (;;) {
+	const int timing_status = iolog_read_timing_record(
+	    &closure->iolog_files[IOFD_TIMING], timing);
+	switch (timing_status) {
+	case 0:
+	    /* OK */
+	    break;
+	case 1:
+	    /* no more IO buffers */
+	    closure->state = SEND_EXIT;
+	    debug_return_bool(fmt_exit_message(closure));
+	case -1:
+	default:
+	    debug_return_bool(false);
+	}
 
-    /* TODO: fill write buffer with multiple messages */
-again:
-    switch (iolog_read_timing_record(&closure->iolog_files[IOFD_TIMING], timing)) {
-    case 0:
-	/* OK */
-	break;
-    case 1:
-	/* no more IO buffers */
-	closure->state = SEND_EXIT;
-	debug_return_bool(fmt_exit_message(closure));
-    case -1:
-    default:
-	debug_return_bool(false);
-    }
+	/* Track elapsed time for comparison with commit points. */
+	sudo_timespecadd(&closure->elapsed, &timing->delay, &closure->elapsed);
 
-    /* Track elapsed time for comparison with commit points. */
-    sudo_timespecadd(&timing->delay, &closure->elapsed, &closure->elapsed);
+	/* If there is a stopping point, make sure we haven't reached it. */
+	if (sudo_timespecisset(&closure->stop_after)) {
+	    if (sudo_timespeccmp(&closure->elapsed, &closure->stop_after, >)) {
+		/* Reached limit, force premature end. */
+		sudo_timespecsub(&closure->elapsed, &timing->delay,
+		    &closure->elapsed);
+		debug_return_bool(false);
+	    }
+	}
 
-    /* If we have a restart point, ignore records until we hit it. */
-    if (sudo_timespecisset(&closure->restart)) {
-	if (sudo_timespeccmp(&closure->restart, &closure->elapsed, >=))
-	    goto again;
-	sudo_timespecclear(&closure->restart);	/* caught up */
-    }
+	/* If we have a restart point, ignore records until we hit it. */
+	if (sudo_timespecisset(&closure->restart)) {
+	    if (sudo_timespeccmp(&closure->restart, &closure->elapsed, >=))
+		continue;
+	    sudo_timespecclear(&closure->restart);	/* caught up */
+	}
 
-    switch (timing->event) {
-    case IO_EVENT_STDIN:
-	ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_STDIN_BUF, closure, buf);
-	break;
-    case IO_EVENT_STDOUT:
-	ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_STDOUT_BUF, closure, buf);
-	break;
-    case IO_EVENT_STDERR:
-	ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_STDERR_BUF, closure, buf);
-	break;
-    case IO_EVENT_TTYIN:
-	ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_TTYIN_BUF, closure, buf);
-	break;
-    case IO_EVENT_TTYOUT:
-	ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_TTYOUT_BUF, closure, buf);
-	break;
-    case IO_EVENT_WINSIZE:
-	ret = fmt_winsize(closure, buf);
-	break;
-    case IO_EVENT_SUSPEND:
-	ret = fmt_suspend(closure, buf);
-	break;
-    default:
-	sudo_warnx(U_("unexpected I/O event %d"), timing->event);
-	break;
+	switch (timing->event) {
+	case IO_EVENT_STDIN:
+	    ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_STDIN_BUF, closure);
+	    break;
+	case IO_EVENT_STDOUT:
+	    ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_STDOUT_BUF, closure);
+	    break;
+	case IO_EVENT_STDERR:
+	    ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_STDERR_BUF, closure);
+	    break;
+	case IO_EVENT_TTYIN:
+	    ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_TTYIN_BUF, closure);
+	    break;
+	case IO_EVENT_TTYOUT:
+	    ret = fmt_io_buf(CLIENT_MESSAGE__TYPE_TTYOUT_BUF, closure);
+	    break;
+	case IO_EVENT_WINSIZE:
+	    ret = fmt_winsize(closure);
+	    break;
+	case IO_EVENT_SUSPEND:
+	    ret = fmt_suspend(closure);
+	    break;
+	default:
+	    sudo_warnx(U_("unexpected I/O event %d"), timing->event);
+	    break;
+	}
+
+	/* Keep filling write buffer as long as we only have one of them. */
+	if (!ret)
+	    break;
+	if (TAILQ_NEXT(TAILQ_FIRST(&closure->write_bufs), entries) != NULL)
+	    break;
     }
 
     debug_return_bool(ret);
@@ -938,7 +1143,7 @@ handle_server_hello(ServerHello *msg, struct client_closure *closure)
         if (msg->redirect != NULL && msg->redirect[0] != '\0')
             printf("Redirect: %s\n", msg->redirect);
         for (n = 0; n < msg->n_servers; n++) {
-            printf("Server %zu: %s\n", n + 1, msg->servers[n]);
+            printf("Server %u: %s\n", (unsigned int)n + 1, msg->servers[n]);
         }
     }
 
@@ -962,8 +1167,8 @@ handle_commit_point(TimeSpec *commit_point, struct client_closure *closure)
 
     sudo_debug_printf(SUDO_DEBUG_INFO, "%s: commit point: [%lld, %d]",
 	__func__, (long long)commit_point->tv_sec, commit_point->tv_nsec);
-    closure->committed.tv_sec = commit_point->tv_sec;
-    closure->committed.tv_nsec = commit_point->tv_nsec;
+    closure->committed.tv_sec = (time_t)commit_point->tv_sec;
+    closure->committed.tv_nsec = (long)commit_point->tv_nsec;
 
     debug_return_bool(true);
 }
@@ -1024,7 +1229,7 @@ handle_server_message(uint8_t *buf, size_t len,
     sudo_debug_printf(SUDO_DEBUG_INFO, "%s: unpacking ServerMessage", __func__);
     msg = server_message__unpack(NULL, len, buf);
     if (msg == NULL) {
-	sudo_warnx("%s", U_("unable to unpack ServerMessage"));
+	sudo_warnx(U_("unable to unpack %s size %zu"), "ServerMessage", len);
 	debug_return_bool(false);
     }
 
@@ -1081,11 +1286,11 @@ server_msg_cb(int fd, int what, void *v)
 {
     struct client_closure *closure = v;
     struct connection_buffer *buf = &closure->read_buf;
-    ssize_t nread;
+    size_t nread;
     uint32_t msg_len;
     debug_decl(server_msg_cb, SUDO_DEBUG_UTIL);
 
-    /* For TLS we may need to read as part of SSL_write(). */
+    /* For TLS we may need to read as part of SSL_write_ex(). */
     if (closure->write_instead_of_read) {
 	closure->write_instead_of_read = false;
         client_msg_cb(fd, what, v);
@@ -1099,13 +1304,16 @@ server_msg_cb(int fd, int what, void *v)
 
 #if defined(HAVE_OPENSSL)
     if (cert != NULL) {
+	SSL *ssl = closure->tls_client.ssl;
+	int result;
 	sudo_debug_printf(SUDO_DEBUG_INFO, "%s: reading ServerMessage (TLS)", __func__);
-        nread = SSL_read(closure->ssl, buf->data + buf->len, buf->size - buf->len);
-        if (nread <= 0) {
+        result = SSL_read_ex(ssl, buf->data + buf->len, buf->size - buf->len,
+	    &nread);
+        if (result <= 0) {
+	    unsigned long errcode;
 	    const char *errstr;
-	    int err;
 
-            switch (SSL_get_error(closure->ssl, nread)) {
+            switch (SSL_get_error(ssl, result)) {
 		case SSL_ERROR_ZERO_RETURN:
 		    /* ssl connection shutdown cleanly */
 		    nread = 0;
@@ -1113,12 +1321,12 @@ server_msg_cb(int fd, int what, void *v)
                 case SSL_ERROR_WANT_READ:
                     /* ssl wants to read more, read event is always active */
 		    sudo_debug_printf(SUDO_DEBUG_NOTICE|SUDO_DEBUG_LINENO,
-			"SSL_read returns SSL_ERROR_WANT_READ");
+			"SSL_read_ex returns SSL_ERROR_WANT_READ");
                     debug_return;
                 case SSL_ERROR_WANT_WRITE:
                     /* ssl wants to write, schedule a write if not pending */
 		    sudo_debug_printf(SUDO_DEBUG_NOTICE|SUDO_DEBUG_LINENO,
-			"SSL_read returns SSL_ERROR_WANT_WRITE");
+			"SSL_read_ex returns SSL_ERROR_WANT_WRITE");
 		    if (!sudo_ev_pending(closure->write_ev, SUDO_EV_WRITE, NULL)) {
 			/* Enable a temporary write event. */
 			if (sudo_ev_add(closure->evbase, closure->write_ev, NULL, false) == -1) {
@@ -1127,7 +1335,7 @@ server_msg_cb(int fd, int what, void *v)
 			}
 			closure->temporary_write_event = true;
 		    }
-		    /* Redirect write event to finish SSL_read() */
+		    /* Redirect write event to finish SSL_read_ex() */
 		    closure->read_instead_of_write = true;
                     debug_return;
                 case SSL_ERROR_SSL:
@@ -1137,44 +1345,53 @@ server_msg_cb(int fd, int what, void *v)
                      * alert when we read ServerHello.  Convert to a more useful
                      * message and hope that no actual internal error occurs.
                      */
-                    err = ERR_get_error();
+                    errcode = ERR_get_error();
+#if !defined(HAVE_WOLFSSL)
                     if (closure->state == RECV_HELLO &&
-                        ERR_GET_REASON(err) == SSL_R_TLSV1_ALERT_INTERNAL_ERROR) {
-                        errstr = "host name does not match certificate";
-                    } else {
-                        errstr = ERR_reason_error_string(err);
+                        ERR_GET_REASON(errcode) == SSL_R_TLSV1_ALERT_INTERNAL_ERROR) {
+                        errstr = U_("host name does not match certificate");
+                    } else
+#endif
+		    {
+                        errstr = ERR_reason_error_string(errcode);
                     }
-                    sudo_warnx("%s", errstr);
+                    sudo_warnx("%s", errstr ? errstr : strerror(errno));
                     goto bad;
                 case SSL_ERROR_SYSCALL:
-                    sudo_warn("recv");
+                    sudo_warn("SSL_read_ex");
                     goto bad;
                 default:
                     errstr = ERR_reason_error_string(ERR_get_error());
-                    sudo_warnx("recv: %s", errstr);
+                    sudo_warnx("SSL_read_ex: %s",
+			errstr ? errstr : strerror(errno));
                     goto bad;
             }
         }
     } else
 #endif
     {
+	ssize_t n;
+
 	sudo_debug_printf(SUDO_DEBUG_INFO, "%s: reading ServerMessage", __func__);
-	nread = recv(fd, buf->data + buf->len, buf->size - buf->len, 0);
+	n = read(fd, buf->data + buf->len, buf->size - buf->len);
+	if (n < 0) {
+	    if (errno == EAGAIN || errno == EINTR)
+		debug_return;
+	    sudo_warn("read");
+	    goto bad;
+	}
+	nread = (size_t)n;
     }
     sudo_debug_printf(SUDO_DEBUG_INFO, "%s: received %zd bytes from server",
 	__func__, nread);
-    switch (nread) {
-    case -1:
-	if (errno == EAGAIN)
-	    debug_return;
-	sudo_warn("recv");
-	goto bad;
-    case 0:
+    if (nread == 0) {
 	if (closure->state != FINISHED)
 	    sudo_warnx("%s", U_("premature EOF"));
 	goto bad;
-    default:
-	break;
+    }
+    if (nread > SIZE_MAX - buf->len) {
+	sudo_warnx(U_("internal error, %s overflow"), __func__);
+	goto bad;
     }
     buf->len += nread;
 
@@ -1218,14 +1435,19 @@ static void
 client_msg_cb(int fd, int what, void *v)
 {
     struct client_closure *closure = v;
-    struct connection_buffer *buf = &closure->write_buf;
-    ssize_t nwritten;
+    struct connection_buffer *buf;
+    size_t nwritten;
     debug_decl(client_msg_cb, SUDO_DEBUG_UTIL);
 
-    /* For TLS we may need to write as part of SSL_read(). */
+    if ((buf = TAILQ_FIRST(&closure->write_bufs)) == NULL) {
+	sudo_warnx(U_("missing write buffer for client %s"), "localhost");
+	goto bad;
+    }
+
+    /* For TLS we may need to write as part of SSL_read_ex(). */
     if (closure->read_instead_of_write) {
 	closure->read_instead_of_write = false;
-        /* Delete write event if it was only due to SSL_read(). */
+        /* Delete write event if it was only due to SSL_read_ex(). */
         if (closure->temporary_write_event) {
             closure->temporary_write_event = false;
             sudo_ev_del(closure->evbase, closure->write_ev);
@@ -1240,46 +1462,56 @@ client_msg_cb(int fd, int what, void *v)
     }
 
     sudo_debug_printf(SUDO_DEBUG_INFO,
-    	"%s: sending %u bytes to server", __func__, buf->len - buf->off);
+    	"%s: sending %zu bytes to server", __func__, buf->len - buf->off);
 
 #if defined(HAVE_OPENSSL)
     if (cert != NULL) {
-        nwritten = SSL_write(closure->ssl, buf->data + buf->off, buf->len - buf->off);
-        if (nwritten <= 0) {
+	SSL *ssl = closure->tls_client.ssl;
+        const int result = SSL_write_ex(ssl, buf->data + buf->off,
+	    buf->len - buf->off, &nwritten);
+        if (result <= 0) {
 	    const char *errstr;
 
-            switch (SSL_get_error(closure->ssl, nwritten)) {
+            switch (SSL_get_error(ssl, result)) {
 		case SSL_ERROR_ZERO_RETURN:
 		    /* ssl connection shutdown */
 		    goto bad;
                 case SSL_ERROR_WANT_READ:
                     /* ssl wants to read, read event always active */
 		    sudo_debug_printf(SUDO_DEBUG_NOTICE|SUDO_DEBUG_LINENO,
-			"SSL_write returns SSL_ERROR_WANT_READ");
-		    /* Redirect read event to finish SSL_write() */
+			"SSL_write_ex returns SSL_ERROR_WANT_READ");
+		    /* Redirect read event to finish SSL_write_ex() */
 		    closure->write_instead_of_read = true;
                     debug_return;
                 case SSL_ERROR_WANT_WRITE:
 		    /* ssl wants to write more, write event remains active */
 		    sudo_debug_printf(SUDO_DEBUG_NOTICE|SUDO_DEBUG_LINENO,
-			"SSL_write returns SSL_ERROR_WANT_WRITE");
+			"SSL_write_ex returns SSL_ERROR_WANT_WRITE");
                     debug_return;
                 case SSL_ERROR_SYSCALL:
-                    sudo_warn("recv");
+                    sudo_warn("SSL_write_ex");
                     goto bad;
                 default:
 		    errstr = ERR_reason_error_string(ERR_get_error());
-		    sudo_warnx("send: %s", errstr);
+		    sudo_warnx("SSL_write_ex: %s",
+			errstr ? errstr : strerror(errno));
                     goto bad;
             }
         }
     } else
 #endif
     {
-	nwritten = send(fd, buf->data + buf->off, buf->len - buf->off, 0);
+	const ssize_t n = write(fd, buf->data + buf->off, buf->len - buf->off);
+	if (n < 0) {
+	    if (errno == EAGAIN || errno == EINTR)
+		debug_return;
+	    sudo_warn("write");
+	    goto bad;
+	}
+	nwritten = (size_t)n;
     }
-    if (nwritten == -1) {
-	sudo_warn("send");
+    if (nwritten > SIZE_MAX - buf->off) {
+	sudo_warnx(U_("internal error, %s overflow"), __func__);
 	goto bad;
     }
     buf->off += nwritten;
@@ -1287,11 +1519,16 @@ client_msg_cb(int fd, int what, void *v)
     if (buf->off == buf->len) {
 	/* sent entire message */
 	sudo_debug_printf(SUDO_DEBUG_INFO,
-	    "%s: finished sending %u bytes to server", __func__, buf->len);
+	    "%s: finished sending %zu bytes to server", __func__, buf->len);
 	buf->off = 0;
 	buf->len = 0;
-	if (!client_message_completion(closure))
-	    goto bad;
+	TAILQ_REMOVE(&closure->write_bufs, buf, entries);
+	TAILQ_INSERT_TAIL(&closure->free_bufs, buf, entries);
+	if (TAILQ_EMPTY(&closure->write_bufs)) {
+	    /* Write queue empty, check state. */
+	    if (!client_message_completion(closure))
+		goto bad;
+	}
     }
     debug_return;
 
@@ -1316,14 +1553,14 @@ parse_timespec(struct timespec *ts, char *strval)
 	*nsecstr++ = '\0';
 
     ts->tv_nsec = 0;
-    ts->tv_sec = sudo_strtonum(strval, 0, TIME_T_MAX, &errstr);
+    ts->tv_sec = (time_t)sudo_strtonum(strval, 0, TIME_T_MAX, &errstr);
     if (errstr != NULL) {
 	sudo_warnx(U_("%s: %s"), strval, U_(errstr));
 	debug_return_bool(false);
     }
 
     if (nsecstr != NULL) {
-	ts->tv_nsec = sudo_strtonum(nsecstr, 0, LONG_MAX, &errstr);
+	ts->tv_nsec = (long)sudo_strtonum(nsecstr, 0, LONG_MAX, &errstr);
 	if (errstr != NULL) {
 	    sudo_warnx(U_("%s: %s"), nsecstr, U_(errstr));
 	    debug_return_bool(false);
@@ -1335,255 +1572,42 @@ parse_timespec(struct timespec *ts, char *strval)
     debug_return_bool(true);
 }
 
-#if defined(HAVE_OPENSSL)
-/*
- * Check that the server's certificate is valid that it contains the
- * server name or IP address.
- * Returns 0 if the cert is invalid, else 1.
- */
-static int
-verify_peer_identity(int preverify_ok, X509_STORE_CTX *ctx)
-{
-    X509 *current_cert;
-    X509 *peer_cert;
-    debug_decl(verify_peer_identity, SUDO_DEBUG_UTIL);
-
-    /* if pre-verification of the cert failed, just propagate that result back */
-    if (preverify_ok != 1) {
-        debug_return_int(0);
-    }
-
-    /* since this callback is called for each cert in the chain,
-     * check that current cert is the peer's certificate
-     */
-    current_cert = X509_STORE_CTX_get_current_cert(ctx);
-    peer_cert = X509_STORE_CTX_get0_cert(ctx);
-    if (current_cert != peer_cert) {
-        debug_return_int(1);
-    }
-
-    if (validate_hostname(peer_cert, server_name, server_ip, 0) == MatchFound) {
-        debug_return_int(1);
-    }
-
-    debug_return_int(0);
-}
-
-static SSL_CTX *
-init_tls_client_context(const char *ca_bundle_file, const char *cert_file, const char *key_file)
-{
-    const SSL_METHOD *method;
-    SSL_CTX *ctx = NULL;
-    debug_decl(init_tls_client_context, SUDO_DEBUG_UTIL);
-
-    SSL_library_init();
-    OpenSSL_add_all_algorithms();
-    SSL_load_error_strings();
-
-    if ((method = TLS_client_method()) == NULL) {
-        sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
-            "creation of SSL_METHOD failed: %s",
-            ERR_error_string(ERR_get_error(), NULL));
-        goto bad;
-    }
-    if ((ctx = SSL_CTX_new(method)) == NULL) {
-        sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
-            "creation of new SSL_CTX object failed: %s",
-            ERR_error_string(ERR_get_error(), NULL));
-        goto bad;
-    }
-#ifdef HAVE_SSL_CTX_SET_MIN_PROTO_VERSION
-    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION)) {
-        sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
-            "unable to restrict min. protocol version: %s",
-            ERR_error_string(ERR_get_error(), NULL));
-        goto bad;
-    }
-#else
-    SSL_CTX_set_options(ctx,
-        SSL_OP_NO_SSLv2|SSL_OP_NO_SSLv3|SSL_OP_NO_TLSv1|SSL_OP_NO_TLSv1_1);
-#endif
-
-    if (cert_file) {
-        if (!SSL_CTX_use_certificate_chain_file(ctx, cert_file)) {
-            sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
-                "unable to load cert to the ssl context: %s",
-                ERR_error_string(ERR_get_error(), NULL));
-            goto bad;
-        }
-        if (!SSL_CTX_use_PrivateKey_file(ctx, key_file, X509_FILETYPE_PEM)) {
-            sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
-                "unable to load key to the ssl context: %s",
-                ERR_error_string(ERR_get_error(), NULL));
-            goto bad;
-        }
-    }
-
-    if (ca_bundle_file != NULL) {
-        /* sets the location of the CA bundle file for verification purposes */
-        if (SSL_CTX_load_verify_locations(ctx, ca_bundle_file, NULL) <= 0) {
-            sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
-                "calling SSL_CTX_load_verify_locations() failed: %s",
-                ERR_error_string(ERR_get_error(), NULL));
-            goto bad;
-        }
-    }
-
-    if (verify_server) {
-        /* verify server cert during the handshake */
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, verify_peer_identity);
-    }
-
-    goto done;
-
-bad:
-    SSL_CTX_free(ctx);
-
-done:
-    debug_return_ptr(ctx);
-}
-
-static void
-tls_connect_cb(int sock, int what, void *v)
-{
-    struct client_closure *closure = v;
-    struct sudo_event_base *evbase = closure->evbase;
-    struct timespec timeo = { TLS_HANDSHAKE_TIMEO_SEC, 0 };
-    const char *errstr;
-    int con_stat;
-    debug_decl(tls_connect_cb, SUDO_DEBUG_UTIL);
-
-    if (what == SUDO_EV_TIMEOUT) {
-        sudo_warnx("%s", U_("TLS handshake timeout occurred"));
-        goto bad;
-    }
-
-    con_stat = SSL_connect(closure->ssl);
-
-    if (con_stat == 1) {
-	sudo_debug_printf(SUDO_DEBUG_INFO|SUDO_DEBUG_LINENO,
-	    "SSL_connect successful");
-        closure->tls_connect_state = true;
-    } else {
-        switch (SSL_get_error(closure->ssl, con_stat)) {
-            /* TLS handshake is not finished, reschedule event */
-            case SSL_ERROR_WANT_READ:
-		sudo_debug_printf(SUDO_DEBUG_NOTICE|SUDO_DEBUG_LINENO,
-		    "SSL_connect returns SSL_ERROR_WANT_READ");
-		if (what != SUDO_EV_READ) {
-		    if (sudo_ev_set(closure->tls_connect_ev, closure->sock,
-			    SUDO_EV_READ, tls_connect_cb, closure) == -1) {
-			sudo_warnx("%s", U_("unable to set event"));
-			goto bad;
-		    }
-		}
-                if (sudo_ev_add(evbase, closure->tls_connect_ev, &timeo, false) == -1) {
-                    sudo_warnx("%s", U_("unable to add event to queue"));
-		    goto bad;
-                }
-		break;
-            case SSL_ERROR_WANT_WRITE:
-		sudo_debug_printf(SUDO_DEBUG_NOTICE|SUDO_DEBUG_LINENO,
-		    "SSL_connect returns SSL_ERROR_WANT_WRITE");
-		if (what != SUDO_EV_WRITE) {
-		    if (sudo_ev_set(closure->tls_connect_ev, closure->sock,
-			    SUDO_EV_WRITE, tls_connect_cb, closure) == -1) {
-			sudo_warnx("%s", U_("unable to set event"));
-			goto bad;
-		    }
-		}
-                if (sudo_ev_add(evbase, closure->tls_connect_ev, &timeo, false) == -1) {
-                    sudo_warnx("%s", U_("unable to add event to queue"));
-		    goto bad;
-                }
-		break;
-	    case SSL_ERROR_SYSCALL:
-                sudo_warnx(U_("TLS connection failed: %s"), strerror(errno));
-		goto bad;
-            default:
-		errstr = ERR_reason_error_string(ERR_get_error());
-                sudo_warnx(U_("TLS connection failed: %s"), errstr);
-                goto bad;
-        }
-    }
-
-    if (closure->tls_connect_state) {
-	if (!testrun) {
-	    printf("Negotiated protocol version: %s\n", SSL_get_version(closure->ssl));
-	    printf("Negotiated ciphersuite: %s\n", SSL_get_cipher(closure->ssl));
-	}
-
-	/* Done with TLS connect, send ClientHello */
-	sudo_ev_free(closure->tls_connect_ev);
-	closure->tls_connect_ev = NULL;
-	if (!fmt_client_hello(closure))
-	    goto bad;
-    }
-
-    debug_return;
-
-bad:
-    sudo_ev_loopbreak(evbase);
-    debug_return;
-}
-
-static bool
-tls_setup(struct client_closure *closure)
-{
-    const char *errstr;
-    debug_decl(tls_setup, SUDO_DEBUG_UTIL);
-
-    if ((ssl_ctx = init_tls_client_context(ca_bundle, cert, key)) == NULL) {
-	errstr = ERR_reason_error_string(ERR_get_error());
-        sudo_warnx(U_("Unable to initialize ssl context: %s"), errstr);
-        goto bad;
-    }
-    if ((closure->ssl = SSL_new(ssl_ctx)) == NULL) {
-	errstr = ERR_reason_error_string(ERR_get_error());
-        sudo_warnx(U_("Unable to allocate ssl object: %s"), errstr);
-        goto bad;
-    }
-    if (SSL_set_fd(closure->ssl, closure->sock) <= 0) {
-	errstr = ERR_reason_error_string(ERR_get_error());
-        sudo_warnx(U_("Unable to attach socket to the ssl object: %s"),
-	    errstr);
-        goto bad;
-    }
-
-    if (sudo_ev_add(closure->evbase, closure->tls_connect_ev, NULL, false) == -1) {
-	sudo_warnx("%s", U_("unable to add event to queue"));
-	goto bad;
-    }
-
-    debug_return_bool(true);
-
-bad:
-    debug_return_bool(false);
-}
-#endif /* HAVE_OPENSSL */
-
 /*
  * Free client closure contents.
  */
 static void
 client_closure_free(struct client_closure *closure)
 {
+    struct connection_buffer *buf;
     debug_decl(connection_closure_free, SUDO_DEBUG_UTIL);
 
     if (closure != NULL) {
 	TAILQ_REMOVE(&connections, closure, entries);
 #if defined(HAVE_OPENSSL)
-        if (closure->ssl != NULL) {
-            SSL_shutdown(closure->ssl);
-            SSL_free(closure->ssl);
+        if (closure->tls_client.ssl != NULL) {
+            if (SSL_shutdown(closure->tls_client.ssl) == 0)
+		SSL_shutdown(closure->tls_client.ssl);
+            SSL_free(closure->tls_client.ssl);
         }
-	sudo_ev_free(closure->tls_connect_ev);
+	sudo_ev_free(closure->tls_client.tls_connect_ev);
 #endif
         sudo_ev_free(closure->read_ev);
         sudo_ev_free(closure->write_ev);
         free(closure->read_buf.data);
-        free(closure->write_buf.data);
         free(closure->buf);
+	while ((buf = TAILQ_FIRST(&closure->write_bufs)) != NULL) {
+	    sudo_debug_printf(SUDO_DEBUG_WARN|SUDO_DEBUG_LINENO,
+		"discarding write buffer %p, len %zu", buf, buf->len - buf->off);
+	    TAILQ_REMOVE(&closure->write_bufs, buf, entries);
+	    free(buf->data);
+	    free(buf);
+	}
+	while ((buf = TAILQ_FIRST(&closure->free_bufs)) != NULL) {
+	    TAILQ_REMOVE(&closure->free_bufs, buf, entries);
+	    free(buf->data);
+	    free(buf);
+	}
+	shutdown(closure->sock, SHUT_RDWR);
         close(closure->sock);
         free(closure);
     }
@@ -1596,9 +1620,10 @@ client_closure_free(struct client_closure *closure)
  */
 static struct client_closure *
 client_closure_alloc(int sock, struct sudo_event_base *base,
-    struct timespec *elapsed, struct timespec *restart, const char *iolog_id,
+    struct timespec *restart, struct timespec *stop_after, const char *iolog_id,
     char *reject_reason, bool accept_only, struct eventlog *evlog)
 {
+    struct connection_buffer *buf;
     struct client_closure *closure;
     debug_decl(client_closure_alloc, SUDO_DEBUG_UTIL);
 
@@ -1607,6 +1632,8 @@ client_closure_alloc(int sock, struct sudo_event_base *base,
 
     closure->sock = sock;
     closure->evbase = base;
+    TAILQ_INIT(&closure->write_bufs);
+    TAILQ_INIT(&closure->free_bufs);
 
     TAILQ_INSERT_TAIL(&connections, closure, entries);
 
@@ -1615,10 +1642,10 @@ client_closure_alloc(int sock, struct sudo_event_base *base,
     closure->reject_reason = reject_reason;
     closure->evlog = evlog;
 
-    closure->elapsed.tv_sec = elapsed->tv_sec;
-    closure->elapsed.tv_nsec = elapsed->tv_nsec;
     closure->restart.tv_sec = restart->tv_sec;
     closure->restart.tv_nsec = restart->tv_nsec;
+    closure->stop_after.tv_sec = stop_after->tv_sec;
+    closure->stop_after.tv_nsec = stop_after->tv_nsec;
 
     closure->iolog_id = iolog_id;
 
@@ -1632,6 +1659,11 @@ client_closure_alloc(int sock, struct sudo_event_base *base,
     if (closure->read_ev == NULL)
 	goto bad;
 
+    buf = get_free_buf(64 * 1024, closure);
+    if (buf == NULL)
+	goto bad;
+    TAILQ_INSERT_TAIL(&closure->free_bufs, buf, entries);
+
     closure->write_ev = sudo_ev_alloc(sock, SUDO_EV_WRITE|SUDO_EV_PERSIST,
 	client_msg_cb, closure);
     if (closure->write_ev == NULL)
@@ -1639,10 +1671,15 @@ client_closure_alloc(int sock, struct sudo_event_base *base,
 
 #if defined(HAVE_OPENSSL)
     if (cert != NULL) {
-	closure->tls_connect_ev = sudo_ev_alloc(sock, SUDO_EV_WRITE,
-	    tls_connect_cb, closure);
-	if (closure->tls_connect_ev == NULL)
+	closure->tls_client.tls_connect_ev = sudo_ev_alloc(sock, SUDO_EV_WRITE,
+	    tls_connect_cb, &closure->tls_client);
+	if (closure->tls_client.tls_connect_ev == NULL)
 	    goto bad;
+	closure->tls_client.evbase = base;
+	closure->tls_client.parent_closure = closure;
+	closure->tls_client.peer_name = &server_info;
+	closure->tls_client.connect_timeout.tv_sec = TLS_HANDSHAKE_TIMEO_SEC;
+	closure->tls_client.start_fn = tls_start_fn;
     }
 #endif
 
@@ -1653,9 +1690,9 @@ bad:
 }
 
 #if defined(HAVE_OPENSSL)
-static const char short_opts[] = "Ah:i:np:r:R:t:b:c:k:V";
+static const char short_opts[] = "Ah:i:np:r:R:s:t:b:c:k:V";
 #else
-static const char short_opts[] = "Ah:i:Ip:r:R:t:V";
+static const char short_opts[] = "Ah:i:Ip:r:R:t:s:V";
 #endif
 static struct option long_opts[] = {
     { "accept",		no_argument,		NULL,	'A' },
@@ -1665,6 +1702,7 @@ static struct option long_opts[] = {
     { "port",		required_argument,	NULL,	'p' },
     { "restart",	required_argument,	NULL,	'r' },
     { "reject",		required_argument,	NULL,	'R' },
+    { "stop-after",	required_argument,	NULL,	's' },
     { "test",	    	optional_argument,	NULL,	't' },
 #if defined(HAVE_OPENSSL)
     { "ca-bundle",	required_argument,	NULL,	'b' },
@@ -1686,7 +1724,7 @@ main(int argc, char *argv[])
     struct eventlog *evlog;
     const char *port = NULL;
     struct timespec restart = { 0, 0 };
-    struct timespec elapsed = { 0, 0 };
+    struct timespec stop_after = { 0, 0 };
     bool accept_only = false;
     char *reject_reason = NULL;
     const char *iolog_id = NULL;
@@ -1711,9 +1749,9 @@ main(int argc, char *argv[])
 
     /* Read sudo.conf and initialize the debug subsystem. */
     if (sudo_conf_read(NULL, SUDO_CONF_DEBUG) == -1)
-        exit(EXIT_FAILURE);
+        return EXIT_FAILURE;
     sudo_debug_register(getprogname(), NULL, NULL,
-        sudo_conf_debug_files(getprogname()));
+        sudo_conf_debug_files(getprogname()), -1);
 
     if (protobuf_c_version_number() < 1003000)
 	sudo_fatalx("%s", U_("Protobuf-C version 1.3 or higher required"));
@@ -1724,24 +1762,28 @@ main(int argc, char *argv[])
 	    accept_only = true;
 	    break;
 	case 'h':
-	    server_name = optarg;
+	    server_info.name = optarg;
 	    break;
 	case 'i':
 	    iolog_id = optarg;
 	    break;
-	case 'R':
-	    reject_reason = optarg;
-	    break;
 	case 'p':
 	    port = optarg;
+	    break;
+	case 'R':
+	    reject_reason = optarg;
 	    break;
 	case 'r':
 	    if (!parse_timespec(&restart, optarg))
 		goto bad;
 	    open_mode = "r+";
 	    break;
+	case 's':
+	    if (!parse_timespec(&stop_after, optarg))
+		goto bad;
+	    break;
 	case 't':
-	    nr_of_conns = sudo_strtonum(optarg, 1, INT_MAX, &errstr);
+	    nr_of_conns = (int)sudo_strtonum(optarg, 1, INT_MAX, &errstr);
 	    if (errstr != NULL) {
 		sudo_warnx(U_("%s: %s"), optarg, U_(errstr));
 		goto bad;
@@ -1750,7 +1792,7 @@ main(int argc, char *argv[])
 	    break;
 	case 1:
 	    help();
-	    break;
+	    /* NOTREACHED */
 #if defined(HAVE_OPENSSL)
 	case 'b':
 	    ca_bundle = optarg;
@@ -1770,7 +1812,8 @@ main(int argc, char *argv[])
 		PACKAGE_VERSION);
 	    return 0;
 	default:
-	    usage(true);
+	    usage();
+	    /* NOTREACHED */
 	}
     }
     argc -= optind;
@@ -1790,16 +1833,16 @@ main(int argc, char *argv[])
 
     if (sudo_timespecisset(&restart) != (iolog_id != NULL)) {
 	sudo_warnx("%s", U_("both restart point and iolog ID must be specified"));
-	usage(true);
+	usage();
     }
     if (sudo_timespecisset(&restart) && (accept_only || reject_reason)) {
 	sudo_warnx("%s", U_("a restart point may not be set when no I/O is sent"));
-	usage(true);
+	usage();
     }
 
     /* Remaining arg should be to I/O log dir to send. */
     if (argc != 1)
-	usage(true);
+	usage();
     iolog_dir = argv[0];
     if ((iolog_dir_fd = open(iolog_dir, O_RDONLY)) == -1) {
 	sudo_warn("%s", iolog_dir);
@@ -1811,20 +1854,20 @@ main(int argc, char *argv[])
 	goto bad;
 
     if ((evbase = sudo_ev_base_alloc()) == NULL)
-	sudo_fatal(NULL);
+	sudo_fatal(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 
     if (testrun)
         printf("connecting clients...\n");
 
     for (int i = 0; i < nr_of_conns; i++) {
-        sock = connect_server(server_name, port);
+        sock = connect_server(&server_info, port);
         if (sock == -1)
             goto bad;
         
         if (!testrun)
-            printf("Connected to %s:%s\n", server_name, port);
+            printf("Connected to %s:%s\n", server_info.name, port);
 
-        closure = client_closure_alloc(sock, evbase, &elapsed, &restart,
+        closure = client_closure_alloc(sock, evbase, &restart, &stop_after,
 	    iolog_id, reject_reason, accept_only, evlog);
         if (closure == NULL)
             goto bad;
@@ -1840,7 +1883,8 @@ main(int argc, char *argv[])
 
 #if defined(HAVE_OPENSSL)
 	if (cert != NULL) {
-	    if (!tls_setup(closure))
+	    if (!tls_client_setup(closure->sock, ca_bundle, cert, key, NULL,
+		    NULL, NULL, verify_server, false, &closure->tls_client))
 		goto bad;
 	} else
 #endif
@@ -1852,7 +1896,7 @@ main(int argc, char *argv[])
     }  
 
     if (testrun)
-        printf("sending logs...\n");
+        puts("sending logs...");
 
     struct timespec t_start, t_end, t_result;
     sudo_gettime_real(&t_start);
