@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: ISC
  *
- * Copyright (c) 2009-2015, 2019-2020 Todd C. Miller <Todd.Miller@sudo.ws>
+ * Copyright (c) 2009-2015, 2019-2023 Todd C. Miller <Todd.Miller@sudo.ws>
  *
  * Permission to use, copy, modify, and distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -29,21 +29,27 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "sudoers.h"
-#include "log_client.h"
+#include <sudoers.h>
+#ifdef SUDOERS_LOG_CLIENT
+# include <log_client.h>
+#endif
 
 #ifdef HAVE_BSM_AUDIT
-# include "bsm_audit.h"
+# include <bsm_audit.h>
 #endif
 #ifdef HAVE_LINUX_AUDIT
-# include "linux_audit.h"
+# include <linux_audit.h>
 #endif
 #ifdef HAVE_SOLARIS_AUDIT
-# include "solaris_audit.h"
+# include <solaris_audit.h>
 #endif
 
+#ifdef __APPLE__
+#include <errno.h>
+#include <EndpointSecuritySystem/ESSubmitSPI.h>
+#endif /*__APPLE__ */
+
 #ifdef SUDOERS_LOG_CLIENT
-static struct client_closure *client_closure = NULL;
 static struct log_details audit_details;
 #endif
 char *audit_msg = NULL;
@@ -52,14 +58,14 @@ char *audit_msg = NULL;
 extern sudo_dso_public struct audit_plugin sudoers_audit;
 
 static int
-audit_success(char *const argv[])
+audit_success(const struct sudoers_context *ctx, char *const argv[])
 {
     int rc = 0;
     debug_decl(audit_success, SUDOERS_DEBUG_AUDIT);
 
     if (argv != NULL) {
 #ifdef HAVE_BSM_AUDIT
-	if (bsm_audit_success(argv) == -1)
+	if (bsm_audit_success(ctx, argv) == -1)
 	    rc = -1;
 #endif
 #ifdef HAVE_LINUX_AUDIT
@@ -67,7 +73,7 @@ audit_success(char *const argv[])
 	    rc = -1;
 #endif
 #ifdef HAVE_SOLARIS_AUDIT
-	if (solaris_audit_success(argv) == -1)
+	if (solaris_audit_success(ctx, argv) == -1)
 	    rc = -1;
 #endif
     }
@@ -75,8 +81,123 @@ audit_success(char *const argv[])
     debug_return_int(rc);
 }
 
+#ifdef __APPLE_AUDIT__
+static void es_parse_command_info(
+    char * const command_info[],
+    char **command_out,
+    char **to_username_out,
+    uid_t *to_uid_out
+)
+{
+    debug_decl(es_parse_command_info, SUDOERS_DEBUG_PLUGIN);
+    char *p = NULL;
+    for (size_t i = 0; command_info[i] != NULL; i++) {
+         p = strstr(command_info[i], "command=");
+        if (NULL != p) {
+            *command_out = &command_info[i][sizeof("command=") - 1];
+        }
+        
+        p = strstr(command_info[i], "runas_user=");
+        if (NULL != p) {
+            *to_username_out = &command_info[i][sizeof("runas_user=") - 1];
+        }
+
+        p = strstr(command_info[i], "runas_uid=");
+        if (NULL != p) {
+            char *to_uid_str = &command_info[i][sizeof("runas_uid=") - 1];
+            char *end;
+            long value = strtol(to_uid_str, &end, 10);
+            if (!(end == to_uid_str || *end != '\0' || errno == ERANGE)) {
+                *to_uid_out = (uid_t)value;
+            }
+        }
+    }
+    debug_return;
+}
+
+API_AVAILABLE(macos(14.0)) API_UNAVAILABLE(ios, tvos, watchos)
+static void
+es_accept(
+    const struct sudoers_context *ctx,
+    char * const command_info[],
+    char * const run_argv[],
+    char * const run_envp[]
+)
+{
+    debug_decl(es_accept, SUDOERS_DEBUG_PLUGIN);
+    __attribute__((weak_import)) typeof(ess_notify_sudo) ess_notify_sudo;
+    if (ess_notify_sudo == NULL) {
+        sudo_debug_printf(SUDO_DEBUG_INFO,  "%s: failed link ess_notify", __func__);
+        return;
+    }
+
+    char *from_username = ctx->user.name;
+    uid_t from_uid = ctx->user.uid;
+    char *command = NULL;
+    char *to_username = NULL;
+    uid_t to_uid = -1;
+    
+    es_parse_command_info(command_info, &command, &to_username, &to_uid);
+
+    ess_notify_sudo(
+        true, // bool isAccepted
+        NULL, // const ess_sudo_reject_info_t * __nullable reject_info
+        &from_uid, // const uid_t * _Nullable from_uid,
+        from_username, // const char * _Nullable from_username,
+        to_uid == -1 ? NULL: &to_uid, // const uid_t * _Nullable to_uid,
+        to_username, // const char * _Nullable to_username,
+        command // const char* _Nullable command
+    );
+    debug_return;
+}
+
+API_AVAILABLE(macos(14.0)) API_UNAVAILABLE(ios, tvos, watchos)
+static void
+es_reject (
+    const struct sudoers_context *ctx,
+    const char *plugin_name,
+    unsigned int plugin_type,
+    const char *message, 
+    char * const command_info[]
+)
+{
+    debug_decl(es_reject, SUDOERS_DEBUG_PLUGIN);
+    __attribute__((weak_import)) typeof(ess_notify_sudo) ess_notify_sudo;
+    if (ess_notify_sudo == NULL) {
+        sudo_debug_printf(SUDO_DEBUG_INFO,  "%s: failed link ess_notify", __func__);
+        return;
+    }
+
+    char *from_username = ctx->user.name;
+    uid_t from_uid = ctx->user.uid;
+    char *command = NULL;
+    char *to_username = NULL;
+    uid_t to_uid = -1;
+    
+    es_parse_command_info(command_info, &command, &to_username, &to_uid);
+
+    ess_sudo_plugin_type_t lastElement = ESS_SUDO_PLUGIN_TYPE_APPROVAL;
+    ess_sudo_reject_info_t reject_info = {};
+    reject_info.failure_message = message;
+    reject_info.plugin_name = plugin_name;
+    reject_info.plugin_type = plugin_type <= lastElement ? plugin_type: ESS_SUDO_PLUGIN_TYPE_UNKNOWN;
+
+    ess_notify_sudo(
+        false, // bool isAccepted
+        &reject_info, // const ess_sudo_reject_info_t * __nullable reject_info
+        &from_uid, // const uid_t * _Nullable from_uid,
+        from_username, // const char * _Nullable from_username,
+        to_uid == -1 ? NULL: &to_uid, // const uid_t * _Nullable to_uid,
+        to_username, // const char * _Nullable to_username,
+        command // const char* _Nullable command
+    );
+    debug_return;
+}
+#endif /* __APPLE_AUDIT__ */
+
 static int
-audit_failure_int(char *const argv[], const char *message)
+audit_failure_int(const struct sudoers_context *ctx, char *const argv[],
+    const char *message)
 {
     int ret = 0;
     debug_decl(audit_failure_int, SUDOERS_DEBUG_AUDIT);
@@ -84,7 +205,7 @@ audit_failure_int(char *const argv[], const char *message)
 #if defined(HAVE_BSM_AUDIT) || defined(HAVE_LINUX_AUDIT)
     if (def_log_denied && argv != NULL) {
 #ifdef HAVE_BSM_AUDIT
-	if (bsm_audit_failure(argv, message) == -1)
+	if (bsm_audit_failure(ctx, argv, message) == -1)
 	    ret = -1;
 #endif
 #ifdef HAVE_LINUX_AUDIT
@@ -92,7 +213,7 @@ audit_failure_int(char *const argv[], const char *message)
 	    ret = -1;
 #endif
 #ifdef HAVE_SOLARIS_AUDIT
-	if (solaris_audit_failure(argv, message) == -1)
+	if (solaris_audit_failure(ctx, argv, message) == -1)
 	    ret = -1;
 #endif
     }
@@ -102,7 +223,8 @@ audit_failure_int(char *const argv[], const char *message)
 }
 
 int
-vaudit_failure(char *const argv[], char const *const fmt, va_list ap)
+vaudit_failure(const struct sudoers_context *ctx, char *const argv[],
+    char const * restrict const fmt, va_list ap)
 {
     int oldlocale, ret;
     char *message;
@@ -119,7 +241,7 @@ vaudit_failure(char *const argv[], char const *const fmt, va_list ap)
 	free(audit_msg);
 	audit_msg = message;
 
-	ret = audit_failure_int(argv, audit_msg);
+	ret = audit_failure_int(ctx, argv, audit_msg);
     }
 
     sudoers_setlocale(oldlocale, NULL);
@@ -128,14 +250,15 @@ vaudit_failure(char *const argv[], char const *const fmt, va_list ap)
 }
 
 int
-audit_failure(char *const argv[], char const *const fmt, ...)
+audit_failure(const struct sudoers_context *ctx, char *const argv[],
+    char const * restrict const fmt, ...)
 {
     va_list ap;
     int ret;
     debug_decl(audit_failure, SUDOERS_DEBUG_AUDIT);
 
     va_start(ap, fmt);
-    ret = vaudit_failure(argv, fmt, ap);
+    ret = vaudit_failure(ctx, argv, fmt, ap);
     va_end(ap);
 
     debug_return_int(ret);
@@ -157,6 +280,8 @@ sudoers_audit_open(unsigned int version, sudo_conv_t conversation,
 
     sudo_conv = conversation;
     sudo_printf = plugin_printf;
+    if (sudoers_audit.event_alloc != NULL)
+	plugin_event_alloc = sudoers_audit.event_alloc;
 
     bindtextdomain("sudoers", LOCALEDIR);
 
@@ -180,7 +305,7 @@ sudoers_audit_open(unsigned int version, sudo_conv_t conversation,
     info.settings = settings;
     info.user_info = user_info;
     info.plugin_args = plugin_options;
-    ret = sudoers_init(&info, submit_envp);
+    ret = sudoers_init(&info, log_parse_error, submit_envp);
 
     if (ret == true) {
 	/* Unset close function if we don't need it to avoid extra process. */
@@ -197,16 +322,16 @@ sudoers_audit_open(unsigned int version, sudo_conv_t conversation,
     debug_return_int(ret);
 }
 
-#ifdef SUDOERS_LOG_CLIENT
 static void
-audit_to_eventlog(struct eventlog *evlog, char * const command_info[],
-    char * const run_argv[], char * const run_envp[])
+audit_to_eventlog(const struct sudoers_context *ctx, struct eventlog *evlog,
+    char * const command_info[], char * const run_argv[],
+    char * const run_envp[], const char *uuid_str)
 {
     char * const *cur;
     debug_decl(audit_to_eventlog, SUDOERS_DEBUG_PLUGIN);
 
     /* Fill in evlog from sudoers Defaults, run_argv and run_envp. */
-    sudoers_to_eventlog(evlog, run_argv, run_envp);
+    sudoers_to_eventlog(ctx, evlog, NULL, run_argv, run_envp, uuid_str);
 
     /* Update iolog and execution environment from command_info[]. */
     if (command_info != NULL) {
@@ -225,9 +350,6 @@ audit_to_eventlog(struct eventlog *evlog, char * const command_info[],
 	    case 'i':
 		if (strncmp(*cur, "iolog_path=", sizeof("iolog_path=") - 1) == 0) {
 		    evlog->iolog_path = *cur + sizeof("iolog_path=") - 1;
-		    evlog->iolog_file = strrchr(evlog->iolog_path, '/');
-		    if (evlog->iolog_file != NULL)
-			evlog->iolog_file++;
 		    continue;
 		}
 		break;
@@ -244,37 +366,53 @@ audit_to_eventlog(struct eventlog *evlog, char * const command_info[],
     debug_return;
 }
 
+#ifdef SUDOERS_LOG_CLIENT
 static bool
-log_server_accept(char * const command_info[], char * const run_argv[],
-    char * const run_envp[])
+log_server_accept(const struct sudoers_context *ctx, struct eventlog *evlog)
 {
-    struct eventlog *evlog;
-    struct timespec now;
+    struct timespec start_time;
     bool ret = false;
     debug_decl(log_server_accept, SUDOERS_DEBUG_PLUGIN);
 
-    /* Only send accept event to log server if I/O log plugin did not. */
-    if (SLIST_EMPTY(&def_log_servers) || def_log_input || def_log_output)
+    if (SLIST_EMPTY(&def_log_servers))
 	debug_return_bool(true);
 
-    if (sudo_gettime_real(&now) == -1) {
+    if (client_closure != NULL && ISSET(ctx->mode, MODE_POLICY_INTERCEPTED)) {
+	/* Older servers don't support multiple commands per session. */
+	if (!client_closure->subcommands)
+	    debug_return_bool(true);
+    } else {
+	/* Only send accept event to log server if I/O log plugin did not. */
+	if (iolog_enabled)
+	    debug_return_bool(true);
+    }
+
+    if (sudo_gettime_awake(&start_time) == -1) {
 	sudo_warn("%s", U_("unable to get time of day"));
 	goto done;
     }
-    if ((evlog = malloc(sizeof(*evlog))) == NULL) {
-	sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
-	goto done;
+
+    if (client_closure != NULL) {
+	/* Use existing client closure. */
+	if (fmt_accept_message(client_closure, evlog)) {
+	    if (client_closure->write_ev->add(client_closure->write_ev,
+		    &client_closure->log_details->server_timeout) == -1) {
+		sudo_warn("%s", U_("unable to add event to queue"));
+		goto done;
+	    }
+	    ret = true;
+	}
+    } else {
+	if (!init_log_details(&audit_details, evlog))
+	    goto done;
+
+	/* Open connection to log server, send hello and accept messages. */
+	client_closure = log_server_open(&audit_details, &start_time, false,
+	    SEND_ACCEPT, NULL);
+	if (client_closure != NULL)
+	    ret = true;
     }
 
-    audit_to_eventlog(evlog, command_info, run_argv, run_envp);
-    if (!init_log_details(&audit_details, evlog))
-	goto done;
-
-    /* Open connection to log server, send hello and accept messages. */
-    client_closure = log_server_open(&audit_details, &now, false,
-	SEND_ACCEPT, NULL, sudoers_audit.event_alloc);
-    if (client_closure != NULL)
-	ret = true;
 done:
     debug_return_bool(ret);
 }
@@ -306,8 +444,7 @@ log_server_exit(int status_type, int status)
 }
 #else
 static bool
-log_server_accept(char * const command_info[], char * const run_argv[],
-    char * const run_envp[])
+log_server_accept(const struct sudoers_context *ctx, struct eventlog *evlog)
 {
     return true;
 }
@@ -324,27 +461,64 @@ sudoers_audit_accept(const char *plugin_name, unsigned int plugin_type,
     char * const command_info[], char * const run_argv[],
     char * const run_envp[], const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
+    const char *uuid_str = NULL;
+    struct eventlog evlog;
+    static bool first = true;
     int ret = true;
     debug_decl(sudoers_audit_accept, SUDOERS_DEBUG_PLUGIN);
 
     /* Only log the accept event from the sudo front-end */
     if (plugin_type != SUDO_FRONT_END)
 	debug_return_int(true);
+	
+#ifdef __APPLE_AUDIT__
+    if (__builtin_available(macOS 14.0, *)) {
+        es_accept(ctx, command_info, run_argv, run_envp);
+    }
+#endif /* __APPLE_AUDIT__ */
 
+    /* Log sub-commands with the uuid of the original command. */
+    if (!ISSET(ctx->mode, MODE_POLICY_INTERCEPTED))
+	uuid_str = ctx->uuid_str;
+
+    /*
+     * We must always call log_allowed() even if def_log_allowed is disabled
+     * since it will send mail if def_mail_always or def_mail_all_cmnds are
+     * set (it has its own checks for def_log_allowed).
+     */
+    audit_to_eventlog(ctx, &evlog, command_info, run_argv, run_envp, uuid_str);
+    if (!log_allowed(ctx, &evlog) && !def_ignore_logfile_errors)
+	ret = false;
+
+    /*
+     * Skip auditing and log server logging if "log_allowed" is disabled.
+     */
     if (!def_log_allowed)
-	debug_return_int(true);
+	goto done;
 
-    if (audit_success(run_argv) != 0 && !def_ignore_audit_errors)
-	ret = false;
-
-    if (!log_allowed() && !def_ignore_logfile_errors)
-	ret = false;
-
-    if (!log_server_accept(command_info, run_argv, run_envp)) {
+    if (audit_success(ctx, run_argv) != 0) {
 	if (!def_ignore_logfile_errors)
 	    ret = false;
     }
 
+    if (!log_server_accept(ctx, &evlog)) {
+	if (!def_ignore_logfile_errors)
+	    ret = false;
+    }
+
+    if (first) {
+	/* log_subcmds doesn't go through sudo_policy_main again to set this. */
+	if (def_log_subcmds) {
+	    if (!sudoers_set_mode(MODE_POLICY_INTERCEPTED, UINT_MAX)) {
+		sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
+		    "unable to set 0x%x in ctx->mode", MODE_POLICY_INTERCEPTED);
+	    }
+	}
+	first = false;
+    }
+
+done:
     debug_return_int(ret);
 }
 
@@ -352,10 +526,15 @@ static int
 sudoers_audit_reject(const char *plugin_name, unsigned int plugin_type,
     const char *message, char * const command_info[], const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     struct eventlog evlog;
     int ret = true;
     debug_decl(sudoers_audit_reject, SUDOERS_DEBUG_PLUGIN);
-
+#ifdef __APPLE_AUDIT__
+    if (__builtin_available(macOS 14.0, *)) {
+        es_reject(ctx, plugin_name, plugin_type, message, command_info);
+    }
+#endif /* __APPLE_AUDIT__ */
     /* Skip reject events that sudoers generated itself. */
     if (strncmp(plugin_name, "sudoers_", 8) == 0)
 	debug_return_int(true);
@@ -363,16 +542,16 @@ sudoers_audit_reject(const char *plugin_name, unsigned int plugin_type,
     if (!def_log_denied)
 	debug_return_int(true);
 
-    if (audit_failure_int(NewArgv, message) != 0) {
+    if (audit_failure_int(ctx, ctx->runas.argv, message) != 0) {
 	if (!def_ignore_audit_errors)
 	    ret = false;
     }
 
-    audit_to_eventlog(&evlog, command_info, NewArgv, env_get());
+    audit_to_eventlog(ctx, &evlog, command_info, ctx->runas.argv, NULL, NULL);
     if (!eventlog_reject(&evlog, 0, message, NULL, NULL))
 	ret = false;
 
-    if (!log_server_reject(&evlog, message, sudoers_audit.event_alloc))
+    if (!log_server_reject(ctx, &evlog, message))
 	ret = false;
 
     debug_return_int(ret);
@@ -382,8 +561,8 @@ static int
 sudoers_audit_error(const char *plugin_name, unsigned int plugin_type,
     const char *message, char * const command_info[], const char **errstr)
 {
+    const struct sudoers_context *ctx = sudoers_get_context();
     struct eventlog evlog;
-    struct timespec now;
     int ret = true;
     debug_decl(sudoers_audit_error, SUDOERS_DEBUG_PLUGIN);
 
@@ -391,28 +570,22 @@ sudoers_audit_error(const char *plugin_name, unsigned int plugin_type,
     if (strncmp(plugin_name, "sudoers_", 8) == 0)
 	debug_return_int(true);
 
-    if (audit_failure_int(NewArgv, message) != 0) {
+    if (audit_failure_int(ctx, ctx->runas.argv, message) != 0) {
 	if (!def_ignore_audit_errors)
 	    ret = false;
     }
 
-    if (sudo_gettime_real(&now)) {
-	sudo_warn("%s", U_("unable to get time of day"));
-	debug_return_bool(false);
-    }
-
-    audit_to_eventlog(&evlog, command_info, NewArgv, env_get());
-    if (!eventlog_alert(&evlog, 0, &now, message, NULL))
+    audit_to_eventlog(ctx, &evlog, command_info, ctx->runas.argv, NULL, NULL);
+    if (!eventlog_alert(&evlog, 0, &evlog.event_time, message, NULL))
 	ret = false;
 
-    if (!log_server_alert(&evlog, &now, message, NULL,
-	    sudoers_audit.event_alloc))
+    if (!log_server_alert(ctx, &evlog, message, NULL))
 	ret = false;
 
     debug_return_int(ret);
 }
 
-void
+static void
 sudoers_audit_close(int status_type, int status)
 {
     log_server_exit(status_type, status);

@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: ISC
  *
- * Copyright (c) 2009-2021 Todd C. Miller <Todd.Miller@sudo.ws>
+ * Copyright (c) 2009-2024 Todd C. Miller <Todd.Miller@sudo.ws>
  *
  * Permission to use, copy, modify, and distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -32,6 +32,9 @@
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#ifdef __linux__
+# include <sys/prctl.h>
+#endif
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,10 +64,9 @@
 # include <prot.h>
 #endif /* HAVE_GETPRPWNAM && HAVE_SET_AUTH_PARAMETERS */
 
-#include <sudo_usage.h>
-#include "sudo.h"
-#include "sudo_plugin.h"
-#include "sudo_plugin_int.h"
+#include <sudo.h>
+#include <sudo_plugin.h>
+#include <sudo_plugin_int.h>
 
 /*
  * Local variables
@@ -73,11 +75,7 @@ struct plugin_container policy_plugin;
 struct plugin_container_list io_plugins = TAILQ_HEAD_INITIALIZER(io_plugins);
 struct plugin_container_list audit_plugins = TAILQ_HEAD_INITIALIZER(audit_plugins);
 struct plugin_container_list approval_plugins = TAILQ_HEAD_INITIALIZER(approval_plugins);
-struct user_details user_details;
-const char *list_user; /* extern for parse_args.c */
 int sudo_debug_instance = SUDO_DEBUG_INSTANCE_INITIALIZER;
-static struct command_details command_details;
-static int sudo_mode;
 static struct sudo_event_base *sudo_event_base;
 
 struct sudo_gc_entry {
@@ -104,57 +102,50 @@ static void command_info_to_details(char * const info[],
 static void gc_init(void);
 
 /* Policy plugin convenience functions. */
-static void policy_open(struct sudo_settings *settings,
-    char * const user_info[], char * const user_env[]);
-static void policy_close(int exit_status, int error);
+static void policy_open(void);
+static void policy_close(const char *cmnd, int exit_status, int error);
 static int policy_show_version(int verbose);
-static void policy_check(int argc, char * const argv[], char *env_add[],
-    char **command_info[], char **argv_out[], char **user_env_out[]);
+static bool policy_check(int argc, char * const argv[], char *env_add[],
+    char **command_info[], char **run_argv[], char **run_envp[]);
 static void policy_list(int argc, char * const argv[],
-    int verbose, const char *user, char * const envp[]);
-static void policy_validate(char * const argv[], char * const envp[]);
+    int verbose, const char *user);
+static void policy_validate(char * const argv[]);
 static void policy_invalidate(int unlinkit);
 
 /* I/O log plugin convenience functions. */
-static void iolog_open(struct sudo_settings *settings, char * const user_info[],
-    char * const command_details[], int argc, char * const argv[],
-    char * const user_env[]);
+static bool iolog_open(char * const command_info[], int run_argc,
+    char * const run_argv[], char * const run_envp[]);
 static void iolog_close(int exit_status, int error);
-static void iolog_show_version(int verbose, struct sudo_settings *settings,
-    char * const user_info[], int argc, char * const argv[],
-    char * const user_env[]);
+static void iolog_show_version(int verbose, int argc, char * const argv[],
+    char * const envp[]);
 static void unlink_plugin(struct plugin_container_list *plugin_list, struct plugin_container *plugin);
 static void free_plugin_container(struct plugin_container *plugin, bool ioplugin);
 
-/* Audit plugin convenience functions. */
-static void audit_open(struct sudo_settings *settings, char * const user_info[],
-    int submit_optind, char * const submit_argv[], char * const submit_envp[]);
+/* Audit plugin convenience functions (some are public). */
+static void audit_open(void);
 static void audit_close(int exit_status, int error);
 static void audit_show_version(int verbose);
-static void audit_accept(const char *plugin_name,
-    unsigned int plugin_type, char * const command_info[],
-    char * const run_argv[], char * const run_envp[]);
 
-/* Approval plugin convenience functions. */
-static void approval_check(struct sudo_settings *settings,
-    char * const user_info[], int submit_optind, char * const submit_argv[],
-    char * const submit_envp[], char * const command_info[],
-    char * const run_argv[], char * const run_envp[]);
-static void approval_show_version(int verbose, struct sudo_settings *settings,
-    char * const user_info[], int submit_optind, char * const submit_argv[],
-    char * const submit_envp[]);
+/* Approval plugin convenience functions (some are public). */
+static void approval_show_version(int verbose);
 
 sudo_dso_public int main(int argc, char *argv[], char *envp[]);
+
+static struct sudo_settings *sudo_settings;
+static char * const *user_info, * const *submit_argv, * const *submit_envp;
+static int submit_optind;
 
 int
 main(int argc, char *argv[], char *envp[])
 {
+    struct command_details command_details;
+    struct user_details user_details;
+    unsigned int sudo_mode;
     int nargc, status = 0;
-    char **nargv, **env_add, **user_info;
-    char **command_info = NULL, **argv_out = NULL, **user_env_out = NULL;
+    char **nargv, **env_add;
+    char **command_info = NULL, **argv_out = NULL, **run_envp = NULL;
     const char * const allowed_prognames[] = { "sudo", "sudoedit", NULL };
-    struct sudo_settings *settings;
-    int submit_optind;
+    const char *list_user;
     sigset_t mask;
     debug_decl_vars(main, SUDO_DEBUG_MAIN);
 
@@ -184,11 +175,11 @@ main(int argc, char *argv[], char *envp[])
 
     /* Initialize the debug subsystem. */
     if (sudo_conf_read(NULL, SUDO_CONF_DEBUG) == -1)
-	exit(EXIT_FAILURE);
+	return EXIT_FAILURE;
     sudo_debug_instance = sudo_debug_register(getprogname(),
-	NULL, NULL, sudo_conf_debug_files(getprogname()));
+	NULL, NULL, sudo_conf_debug_files(getprogname()), -1);
     if (sudo_debug_instance == SUDO_DEBUG_INSTANCE_ERROR)
-	exit(EXIT_FAILURE);
+	return EXIT_FAILURE;
 
     /* Make sure we are setuid root. */
     sudo_check_suid(argc > 0 ? argv[0] : "sudo");
@@ -206,16 +197,18 @@ main(int argc, char *argv[], char *envp[])
 
     /* Fill in user_info with user name, uid, cwd, etc. */
     if ((user_info = get_user_info(&user_details)) == NULL)
-	exit(EXIT_FAILURE); /* get_user_info printed error message */
+	return EXIT_FAILURE; /* get_user_info printed error message */
 
     /* Disable core dumps if not enabled in sudo.conf. */
     if (sudo_conf_disable_coredump())
 	disable_coredump();
 
-    /* Parse command line arguments. */
-    sudo_mode = parse_args(argc, argv, &submit_optind, &nargc, &nargv,
-	&settings, &env_add);
-    sudo_debug_printf(SUDO_DEBUG_DEBUG, "sudo_mode %d", sudo_mode);
+    /* Parse command line arguments, preserving the original argv/envp. */
+    submit_argv = argv;
+    submit_envp = envp;
+    sudo_mode = parse_args(argc, argv, user_details.shell, &submit_optind,
+	&nargc, &nargv, &sudo_settings, &env_add, &list_user);
+    sudo_debug_printf(SUDO_DEBUG_DEBUG, "sudo_mode 0x%x", sudo_mode);
 
     /* Print sudo version early, in case of plugin init failure. */
     if (ISSET(sudo_mode, MODE_VERSION)) {
@@ -237,21 +230,20 @@ main(int argc, char *argv[], char *envp[])
 
     /* Open policy and audit plugins. */
     /* XXX - audit policy_open errors */
-    audit_open(settings, user_info, submit_optind, argv, envp);
-    policy_open(settings, user_info, envp);
+    audit_open();
+    policy_open();
 
     switch (sudo_mode & MODE_MASK) {
 	case MODE_VERSION:
 	    policy_show_version(!user_details.cred.uid);
-	    iolog_show_version(!user_details.cred.uid, settings, user_info,
-		nargc, nargv, envp);
-	    approval_show_version(!user_details.cred.uid, settings, user_info,
-		submit_optind, argv, envp);
+	    iolog_show_version(!user_details.cred.uid, nargc, nargv,
+		submit_envp);
+	    approval_show_version(!user_details.cred.uid);
 	    audit_show_version(!user_details.cred.uid);
 	    break;
 	case MODE_VALIDATE:
 	case MODE_VALIDATE|MODE_INVALIDATE:
-	    policy_validate(nargv, envp);
+	    policy_validate(nargv);
 	    break;
 	case MODE_KILL:
 	case MODE_INVALIDATE:
@@ -262,12 +254,13 @@ main(int argc, char *argv[], char *envp[])
 	case MODE_LIST:
 	case MODE_LIST|MODE_INVALIDATE:
 	    policy_list(nargc, nargv, ISSET(sudo_mode, MODE_LONG_LIST),
-		list_user, envp);
+		list_user);
 	    break;
 	case MODE_EDIT:
 	case MODE_RUN:
-	    policy_check(nargc, nargv, env_add, &command_info, &argv_out,
-		&user_env_out);
+	    if (!policy_check(nargc, nargv, env_add, &command_info, &argv_out,
+		    &run_envp))
+		goto access_denied;
 
 	    /* Reset nargv/nargc based on argv_out. */
 	    /* XXX - leaks old nargv in shell mode */
@@ -278,31 +271,35 @@ main(int argc, char *argv[], char *envp[])
 		    U_("plugin did not return a command to execute"));
 
 	    /* Approval plugins run after policy plugin accepts the command. */
-	    approval_check(settings, user_info, submit_optind, argv, envp,
-		command_info, nargv, user_env_out);
+	    if (!approval_check(command_info, nargv, run_envp))
+		goto access_denied;
 
 	    /* Open I/O plugin once policy and approval plugins succeed. */
-	    iolog_open(settings, user_info, command_info, nargc, nargv,
-		user_env_out);
+	    if (!iolog_open(command_info, nargc, nargv, run_envp))
+		goto access_denied;
 
 	    /* Audit the accept event on behalf of the sudo front-end. */
-	    audit_accept("sudo", SUDO_FRONT_END, command_info,
-		nargv, user_env_out);
+	    if (!audit_accept("sudo", SUDO_FRONT_END, command_info,
+		    nargv, run_envp))
+		goto access_denied;
 
 	    /* Setup command details and run command/edit. */
 	    command_info_to_details(command_info, &command_details);
+	    if (command_details.utmp_user == NULL)
+		command_details.utmp_user = user_details.username;
+	    command_details.submitcwd = user_details.cwd;
 	    command_details.tty = user_details.tty;
-	    command_details.argv = argv_out;
-	    command_details.envp = user_env_out;
-	    command_details.evbase = sudo_event_base;
+	    command_details.argv = nargv;
+	    command_details.argc = nargc;
+	    command_details.envp = run_envp;
 	    if (ISSET(sudo_mode, MODE_LOGIN_SHELL))
 		SET(command_details.flags, CD_LOGIN_SHELL);
 	    if (ISSET(sudo_mode, MODE_BACKGROUND))
 		SET(command_details.flags, CD_BACKGROUND);
 	    if (ISSET(command_details.flags, CD_SUDOEDIT)) {
-		status = sudo_edit(&command_details);
+		status = sudo_edit(&command_details, &user_details);
 	    } else {
-		status = run_command(&command_details);
+		status = run_command(&command_details, &user_details);
 	    }
 	    /* The close method was called by sudo_edit/run_command. */
 	    break;
@@ -318,20 +315,30 @@ main(int argc, char *argv[], char *envp[])
     if (WIFSIGNALED(status)) {
 	struct sigaction sa;
 
-	if (WCOREDUMP(status))
-	    disable_coredump();
+	/* Make sure sudo doesn't dump core itself. */
+	disable_coredump();
 
+	/* Re-send the signal to the main sudo process. */
 	memset(&sa, 0, sizeof(sa));
 	sigemptyset(&sa.sa_mask);
 	sa.sa_handler = SIG_DFL;
 	sigaction(WTERMSIG(status), &sa, NULL);
 	sudo_debug_exit_int(__func__, __FILE__, __LINE__, sudo_debug_subsys,
-	    WTERMSIG(status) | 128);                
+	    WTERMSIG(status) | 128);
 	kill(getpid(), WTERMSIG(status));
     }
     sudo_debug_exit_int(__func__, __FILE__, __LINE__, sudo_debug_subsys,
 	WEXITSTATUS(status));
-    exit(WEXITSTATUS(status));
+    return WEXITSTATUS(status);
+
+access_denied:
+    /* Policy/approval failure, close policy and audit plugins before exit. */
+    if (policy_plugin.u.policy->version >= SUDO_API_MKVERSION(1, 15))
+	policy_close(NULL, 0, EACCES);
+    audit_close(SUDO_PLUGIN_NO_STATUS, 0);
+    sudo_debug_exit_int(__func__, __FILE__, __LINE__, sudo_debug_subsys,
+	EXIT_FAILURE);
+    return EXIT_FAILURE;
 }
 
 int
@@ -351,7 +358,7 @@ os_init_common(int argc, char *argv[], char *envp[])
 static void
 fix_fds(void)
 {
-    int miss[3], devnull = -1;
+    int miss[3];
     debug_decl(fix_fds, SUDO_DEBUG_UTIL);
 
     /*
@@ -362,7 +369,8 @@ fix_fds(void)
     miss[STDOUT_FILENO] = fcntl(STDOUT_FILENO, F_GETFL, 0) == -1;
     miss[STDERR_FILENO] = fcntl(STDERR_FILENO, F_GETFL, 0) == -1;
     if (miss[STDIN_FILENO] || miss[STDOUT_FILENO] || miss[STDERR_FILENO]) {
-	devnull = open(_PATH_DEVNULL, O_RDWR, S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH);
+	int devnull =
+	    open(_PATH_DEVNULL, O_RDWR, S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH);
 	if (devnull == -1)
 	    sudo_fatal(U_("unable to open %s"), _PATH_DEVNULL);
 	if (miss[STDIN_FILENO] && dup2(devnull, STDIN_FILENO) == -1)
@@ -394,11 +402,14 @@ fill_group_list(const char *user, struct sudo_cred *cred)
      */
     cred->ngroups = sudo_conf_max_groups();
     if (cred->ngroups > 0) {
-	cred->groups = reallocarray(NULL, cred->ngroups, sizeof(GETGROUPS_T));
+	cred->groups =
+	    reallocarray(NULL, (size_t)cred->ngroups, sizeof(GETGROUPS_T));
 	if (cred->groups != NULL) {
-	    /* No error on insufficient space if user specified max_groups. */
-	    (void)sudo_getgrouplist2(user, cred->gid,
-		&cred->groups, &cred->ngroups);
+	    /* Clamp to max_groups if insufficient space for all groups. */
+	    if (sudo_getgrouplist2(user, cred->gid, &cred->groups,
+		    &cred->ngroups) == -1) {
+		cred->ngroups = sudo_conf_max_groups();
+	    }
 	    ret = 0;
 	}
     } else {
@@ -429,7 +440,7 @@ get_user_groups(const char *user, struct sudo_cred *cred)
     cred->groups = NULL;
     group_source = sudo_conf_group_source();
     if (group_source != GROUP_SOURCE_DYNAMIC) {
-	int maxgroups = (int)sysconf(_SC_NGROUPS_MAX);
+	long maxgroups = sysconf(_SC_NGROUPS_MAX);
 	if (maxgroups < 0)
 	    maxgroups = NGROUPS_MAX;
 
@@ -438,10 +449,12 @@ get_user_groups(const char *user, struct sudo_cred *cred)
 	if (cred->ngroups > 0) {
 	    /* Use groups from kernel if not at limit or source is static. */
 	    if (cred->ngroups != maxgroups || group_source == GROUP_SOURCE_STATIC) {
-		cred->groups = reallocarray(NULL, cred->ngroups, sizeof(GETGROUPS_T));
+		cred->groups = reallocarray(NULL, (size_t)cred->ngroups,
+		    sizeof(GETGROUPS_T));
 		if (cred->groups == NULL)
 		    goto done;
-		if ((cred->ngroups = getgroups(cred->ngroups, cred->groups)) < 0) {
+		cred->ngroups = getgroups(cred->ngroups, cred->groups);
+		if (cred->ngroups < 0) {
 		    sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_ERRNO,
 			"%s: unable to get %d groups via getgroups()",
 			__func__, cred->ngroups);
@@ -467,17 +480,20 @@ get_user_groups(const char *user, struct sudo_cred *cred)
     /*
      * Format group list as a comma-separated string of gids.
      */
-    glsize = sizeof("groups=") - 1 + (cred->ngroups * (MAX_UID_T_LEN + 1));
+    glsize = sizeof("groups=") - 1 +
+	((size_t)cred->ngroups * (STRLEN_MAX_UNSIGNED(gid_t) + 1));
     if ((gid_list = malloc(glsize)) == NULL)
 	goto done;
     memcpy(gid_list, "groups=", sizeof("groups=") - 1);
     cp = gid_list + sizeof("groups=") - 1;
+    glsize -= (size_t)(cp - gid_list);
     for (i = 0; i < cred->ngroups; i++) {
-	len = snprintf(cp, glsize - (cp - gid_list), "%s%u",
-	    i ? "," : "", (unsigned int)cred->groups[i]);
-	if (len < 0 || (size_t)len >= glsize - (cp - gid_list))
+	len = snprintf(cp, glsize, "%s%u", i ? "," : "",
+	    (unsigned int)cred->groups[i]);
+	if (len < 0 || (size_t)len >= glsize)
 	    sudo_fatalx(U_("internal error, %s overflow"), __func__);
 	cp += len;
+	glsize -= (size_t)len;
     }
 done:
     debug_return_str(gid_list);
@@ -490,12 +506,13 @@ done:
 static char **
 get_user_info(struct user_details *ud)
 {
-    char *cp, **user_info, path[PATH_MAX];
-    size_t user_info_max = 32 + RLIM_NLIMITS;
-    unsigned int i = 0;
+    char *cp, **info, path[PATH_MAX];
+    size_t info_max = 33 + RLIM_NLIMITS;
+    size_t i = 0, n;
+    dev_t ttydev;
     mode_t mask;
     struct passwd *pw;
-    int fd, n;
+    int ttyfd;
     debug_decl(get_user_info, SUDO_DEBUG_UTIL);
 
     /*
@@ -514,18 +531,19 @@ get_user_info(struct user_details *ud)
     memset(ud, 0, sizeof(*ud));
 
     /* XXX - bound check number of entries */
-    user_info = reallocarray(NULL, user_info_max, sizeof(char *));
-    if (user_info == NULL)
+    info = reallocarray(NULL, info_max, sizeof(char *));
+    if (info == NULL)
 	goto oom;
 
     ud->pid = getpid();
     ud->ppid = getppid();
-    ud->pgid = getpgid(0);
-    fd = open(_PATH_TTY, O_RDWR);
-    if (fd != -1) {
-	if ((ud->tcpgid = tcgetpgrp(fd)) == -1)
+    ud->pgid = getpgrp();
+    ttyfd = open(_PATH_TTY, O_RDWR);
+    sudo_get_ttysize(ttyfd, &ud->ts_rows, &ud->ts_cols);
+    if (ttyfd != -1) {
+	if ((ud->tcpgid = tcgetpgrp(ttyfd)) == -1)
 	    ud->tcpgid = 0;
-	close(fd);
+	close(ttyfd);
     }
     if ((ud->sid = getsid(0)) == -1)
 	ud->sid = 0;
@@ -534,6 +552,9 @@ get_user_info(struct user_details *ud)
     ud->cred.euid = geteuid();
     ud->cred.gid = getgid();
     ud->cred.egid = getegid();
+
+    /* Store cred for use by sudo_askpass(). */
+    sudo_askpass_cred(&ud->cred);
 
 #ifdef HAVE_SETAUTHDB
     aix_setauthdb(IDtouser(ud->cred.uid), NULL);
@@ -545,58 +566,69 @@ get_user_info(struct user_details *ud)
     if (pw == NULL)
 	sudo_fatalx(U_("you do not exist in the %s database"), "passwd");
 
-    user_info[i] = sudo_new_key_val("user", pw->pw_name);
-    if (user_info[i] == NULL)
+    info[i] = sudo_new_key_val("user", pw->pw_name);
+    if (info[i] == NULL)
 	goto oom;
-    ud->username = user_info[i] + sizeof("user=") - 1;
+    ud->username = info[i] + sizeof("user=") - 1;
 
     /* Stash user's shell for use with the -s flag; don't pass to plugin. */
     if ((ud->shell = getenv("SHELL")) == NULL || ud->shell[0] == '\0') {
 	ud->shell = pw->pw_shell[0] ? pw->pw_shell : _PATH_SUDO_BSHELL;
     }
-    if ((ud->shell = strdup(ud->shell)) == NULL)
+    if ((cp = strdup(ud->shell)) == NULL)
 	goto oom;
+    if (!gc_add(GC_PTR, cp))
+	sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+    ud->shell = cp;
 
-    if (asprintf(&user_info[++i], "pid=%d", (int)ud->pid) == -1)
+    if (asprintf(&info[++i], "pid=%d", (int)ud->pid) == -1)
 	goto oom;
-    if (asprintf(&user_info[++i], "ppid=%d", (int)ud->ppid) == -1)
+    if (asprintf(&info[++i], "ppid=%d", (int)ud->ppid) == -1)
 	goto oom;
-    if (asprintf(&user_info[++i], "pgid=%d", (int)ud->pgid) == -1)
+    if (asprintf(&info[++i], "pgid=%d", (int)ud->pgid) == -1)
 	goto oom;
-    if (asprintf(&user_info[++i], "tcpgid=%d", (int)ud->tcpgid) == -1)
+    if (asprintf(&info[++i], "tcpgid=%d", (int)ud->tcpgid) == -1)
 	goto oom;
-    if (asprintf(&user_info[++i], "sid=%d", (int)ud->sid) == -1)
+    if (asprintf(&info[++i], "sid=%d", (int)ud->sid) == -1)
 	goto oom;
-    if (asprintf(&user_info[++i], "uid=%u", (unsigned int)ud->cred.uid) == -1)
+    if (asprintf(&info[++i], "uid=%u", (unsigned int)ud->cred.uid) == -1)
 	goto oom;
-    if (asprintf(&user_info[++i], "euid=%u", (unsigned int)ud->cred.euid) == -1)
+    if (asprintf(&info[++i], "euid=%u", (unsigned int)ud->cred.euid) == -1)
 	goto oom;
-    if (asprintf(&user_info[++i], "gid=%u", (unsigned int)ud->cred.gid) == -1)
+    if (asprintf(&info[++i], "gid=%u", (unsigned int)ud->cred.gid) == -1)
 	goto oom;
-    if (asprintf(&user_info[++i], "egid=%u", (unsigned int)ud->cred.egid) == -1)
+    if (asprintf(&info[++i], "egid=%u", (unsigned int)ud->cred.egid) == -1)
 	goto oom;
 
     if ((cp = get_user_groups(ud->username, &ud->cred)) == NULL)
 	goto oom;
-    user_info[++i] = cp;
+    info[++i] = cp;
+    if (!gc_add(GC_PTR, ud->cred.groups))
+	sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 
     mask = umask(0);
     umask(mask);
-    if (asprintf(&user_info[++i], "umask=0%o", (unsigned int)mask) == -1)
+    if (asprintf(&info[++i], "umask=0%o", (unsigned int)mask) == -1)
 	goto oom;
 
     if (getcwd(path, sizeof(path)) != NULL) {
-	user_info[++i] = sudo_new_key_val("cwd", path);
-	if (user_info[i] == NULL)
+	info[++i] = sudo_new_key_val("cwd", path);
+	if (info[i] == NULL)
 	    goto oom;
-	ud->cwd = user_info[i] + sizeof("cwd=") - 1;
+	ud->cwd = info[i] + sizeof("cwd=") - 1;
     }
 
-    if (get_process_ttyname(path, sizeof(path)) != NULL) {
-	user_info[++i] = sudo_new_key_val("tty", path);
-	if (user_info[i] == NULL)
+    ttydev = get_process_ttyname(path, sizeof(path));
+    if (ttydev != NODEV) {
+	if (asprintf(&info[++i], "ttydev=%lld", (long long)ttydev) == -1)
 	    goto oom;
-	ud->tty = user_info[i] + sizeof("tty=") - 1;
+	/* The terminal device file may be missing in a chroot() jail. */
+	if (path[0] != '\0') {
+	    info[++i] = sudo_new_key_val("tty", path);
+	    if (info[i] == NULL)
+		goto oom;
+	    ud->tty = info[i] + sizeof("tty=") - 1;
+	}
     } else {
 	/* tty may not always be present */
 	if (errno != ENOENT)
@@ -604,36 +636,35 @@ get_user_info(struct user_details *ud)
     }
 
     cp = sudo_gethostname();
-    user_info[++i] = sudo_new_key_val("host", cp ? cp : "localhost");
+    info[++i] = sudo_new_key_val("host", cp ? cp : "localhost");
     free(cp);
-    if (user_info[i] == NULL)
+    if (info[i] == NULL)
 	goto oom;
-    ud->host = user_info[i] + sizeof("host=") - 1;
+    ud->host = info[i] + sizeof("host=") - 1;
 
-    sudo_get_ttysize(&ud->ts_rows, &ud->ts_cols);
-    if (asprintf(&user_info[++i], "lines=%d", ud->ts_rows) == -1)
+    if (asprintf(&info[++i], "lines=%d", ud->ts_rows) == -1)
 	goto oom;
-    if (asprintf(&user_info[++i], "cols=%d", ud->ts_cols) == -1)
+    if (asprintf(&info[++i], "cols=%d", ud->ts_cols) == -1)
 	goto oom;
 
-    n = serialize_limits(&user_info[i + 1], user_info_max - (i + 1));
-    if (n == -1)
+    n = serialize_rlimits(&info[i + 1], info_max - (i + 1));
+    if (n == (size_t)-1)
 	goto oom;
     i += n;
 
-    user_info[++i] = NULL;
+    info[++i] = NULL;
 
     /* Add to list of vectors to be garbage collected at exit. */
-    if (!gc_add(GC_VECTOR, user_info))
+    if (!gc_add(GC_VECTOR, info))
 	goto bad;
 
-    debug_return_ptr(user_info);
+    debug_return_ptr(info);
 oom:
     sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 bad:
-    while (i--)
-	free(user_info[i]);
-    free(user_info);
+    while (i)
+	free(info[--i]);
+    free(info);
     debug_return_ptr(NULL);
 }
 
@@ -643,10 +674,10 @@ bad:
 static void
 command_info_to_details(char * const info[], struct command_details *details)
 {
-    int i;
-    id_t id;
-    char *cp;
     const char *errstr;
+    char *cp;
+    id_t id;
+    size_t i;
     debug_decl(command_info_to_details, SUDO_DEBUG_PCOMM);
 
     memset(details, 0, sizeof(*details));
@@ -680,24 +711,20 @@ command_info_to_details(char * const info[], struct command_details *details)
 
     sudo_debug_printf(SUDO_DEBUG_INFO, "command info from plugin:");
     for (i = 0; info[i] != NULL; i++) {
-	sudo_debug_printf(SUDO_DEBUG_INFO, "    %d: %s", i, info[i]);
+	sudo_debug_printf(SUDO_DEBUG_INFO, "    %zu: %s", i, info[i]);
 	switch (info[i][0]) {
+	    case 'a':
+		SET_STRING("apparmor_profile=", apparmor_profile);
+		break;
 	    case 'c':
 		SET_STRING("chroot=", chroot)
 		SET_STRING("command=", command)
-		SET_STRING("cwd=", cwd)
-		if (strncmp("cwd_optional=", info[i], sizeof("cwd_optional=") - 1) == 0) {
-		    cp = info[i] + sizeof("cwd_optional=") - 1;
-		    details->cwd_optional = sudo_strtobool(cp);
-		    if (details->cwd_optional == -1) {
-			errno = EINVAL;
-			sudo_fatal("%s", info[i]);
-		    }
-		    break;
-		}
+		SET_STRING("cwd=", runcwd)
+		SET_FLAG("cwd_optional=", CD_CWD_OPTIONAL)
 		if (strncmp("closefrom=", info[i], sizeof("closefrom=") - 1) == 0) {
 		    cp = info[i] + sizeof("closefrom=") - 1;
-		    details->closefrom = sudo_strtonum(cp, 0, INT_MAX, &errstr);
+		    details->closefrom =
+			(int)sudo_strtonum(cp, 0, INT_MAX, &errstr);
 		    if (errstr != NULL)
 			sudo_fatalx(U_("%s: %s"), info[i], U_(errstr));
 		    break;
@@ -707,12 +734,14 @@ command_info_to_details(char * const info[], struct command_details *details)
 		SET_FLAG("exec_background=", CD_EXEC_BG)
 		if (strncmp("execfd=", info[i], sizeof("execfd=") - 1) == 0) {
 		    cp = info[i] + sizeof("execfd=") - 1;
-		    details->execfd = sudo_strtonum(cp, 0, INT_MAX, &errstr);
+		    details->execfd =
+			(int)sudo_strtonum(cp, 0, INT_MAX, &errstr);
 		    if (errstr != NULL)
 			sudo_fatalx(U_("%s: %s"), info[i], U_(errstr));
 #ifdef HAVE_FEXECVE
 		    /* Must keep fd open during exec. */
 		    add_preserved_fd(&details->preserved_fds, details->execfd);
+		    SET(details->flags, CD_FEXECVE);
 #else
 		    /* Plugin thinks we support fexecve() but we don't. */
 		    (void)fcntl(details->execfd, F_SETFD, FD_CLOEXEC);
@@ -721,13 +750,18 @@ command_info_to_details(char * const info[], struct command_details *details)
 		    break;
 		}
 		break;
+	    case 'i':
+		SET_FLAG("intercept=", CD_INTERCEPT)
+		SET_FLAG("intercept_verify=", CD_INTERCEPT_VERIFY)
+		break;
 	    case 'l':
 		SET_STRING("login_class=", login_class)
+		SET_FLAG("log_subcmds=", CD_LOG_SUBCMDS)
 		break;
 	    case 'n':
 		if (strncmp("nice=", info[i], sizeof("nice=") - 1) == 0) {
 		    cp = info[i] + sizeof("nice=") - 1;
-		    details->priority = sudo_strtonum(cp, INT_MIN, INT_MAX,
+		    details->priority = (int)sudo_strtonum(cp, INT_MIN, INT_MAX,
 			&errstr);
 		    if (errstr != NULL)
 			sudo_fatalx(U_("%s: %s"), info[i], U_(errstr));
@@ -745,6 +779,10 @@ command_info_to_details(char * const info[], struct command_details *details)
 		}
 		break;
 	    case 'r':
+		if (strncmp("rlimit_", info[i], sizeof("rlimit_") - 1) == 0) {
+		    parse_policy_rlimit(info[i] + sizeof("rlimit_") - 1);
+		    break;
+		}
 		if (strncmp("runas_egid=", info[i], sizeof("runas_egid=") - 1) == 0) {
 		    cp = info[i] + sizeof("runas_egid=") - 1;
 		    id = sudo_strtoid(cp, &errstr);
@@ -774,10 +812,15 @@ command_info_to_details(char * const info[], struct command_details *details)
 		}
 		if (strncmp("runas_groups=", info[i], sizeof("runas_groups=") - 1) == 0) {
 		    cp = info[i] + sizeof("runas_groups=") - 1;
-		    details->cred.ngroups = sudo_parse_gids(cp, NULL, &details->cred.groups);
+		    details->cred.ngroups = sudo_parse_gids(cp, NULL,
+			&details->cred.groups);
 		    /* sudo_parse_gids() will print a warning on error. */
 		    if (details->cred.ngroups == -1)
 			exit(EXIT_FAILURE); /* XXX */
+		    if (!gc_add(GC_PTR, details->cred.groups)) {
+			sudo_fatalx(U_("%s: %s"), __func__,
+			    U_("unable to allocate memory"));
+		    }
 		    break;
 		}
 		if (strncmp("runas_uid=", info[i], sizeof("runas_uid=") - 1) == 0) {
@@ -820,11 +863,20 @@ command_info_to_details(char * const info[], struct command_details *details)
 		SET_FLAG("sudoedit=", CD_SUDOEDIT)
 		SET_FLAG("sudoedit_checkdir=", CD_SUDOEDIT_CHECKDIR)
 		SET_FLAG("sudoedit_follow=", CD_SUDOEDIT_FOLLOW)
+		if (strncmp("sudoedit_nfiles=", info[i], sizeof("sudoedit_nfiles=") - 1) == 0) {
+		    cp = info[i] + sizeof("sudoedit_nfiles=") - 1;
+		    details->nfiles = (int)sudo_strtonum(cp, 1, INT_MAX,
+			&errstr);
+		    if (errstr != NULL)
+			sudo_fatalx(U_("%s: %s"), info[i], U_(errstr));
+		    break;
+		}
 		break;
 	    case 't':
 		if (strncmp("timeout=", info[i], sizeof("timeout=") - 1) == 0) {
 		    cp = info[i] + sizeof("timeout=") - 1;
-		    details->timeout = sudo_strtonum(cp, 0, INT_MAX, &errstr);
+		    details->timeout =
+			(unsigned int)sudo_strtonum(cp, 0, UINT_MAX, &errstr);
 		    if (errstr != NULL)
 			sudo_fatalx(U_("%s: %s"), info[i], U_(errstr));
 		    SET(details->flags, CD_SET_TIMEOUT);
@@ -841,11 +893,15 @@ command_info_to_details(char * const info[], struct command_details *details)
 		    break;
 		}
 		SET_FLAG("umask_override=", CD_OVERRIDE_UMASK)
+		SET_FLAG("use_ptrace=", CD_USE_PTRACE)
 		SET_FLAG("use_pty=", CD_USE_PTY)
 		SET_STRING("utmp_user=", utmp_user)
 		break;
 	}
     }
+
+    /* Only use ptrace(2) for intercept/log_subcmds if supported. */
+    exec_ptrace_fix_flags(details);
 
     if (!ISSET(details->flags, CD_SET_EUID))
 	details->cred.euid = details->cred.uid;
@@ -866,11 +922,24 @@ command_info_to_details(char * const info[], struct command_details *details)
 #endif
     if (details->pw != NULL && (details->pw = pw_dup(details->pw)) == NULL)
 	sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+    if (!gc_add(GC_PTR, details->pw))
+	sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 
 #ifdef HAVE_SELINUX
-    if (details->selinux_role != NULL && is_selinux_enabled() > 0)
+    if (details->selinux_role != NULL && is_selinux_enabled() > 0) {
 	SET(details->flags, CD_RBAC_ENABLED);
+	if (selinux_getexeccon(details->selinux_role, details->selinux_type) != 0)
+	    exit(EXIT_FAILURE);
+    }
 #endif
+
+#ifdef HAVE_APPARMOR
+    if (details->apparmor_profile != NULL && apparmor_is_enabled()) {
+	if (apparmor_prepare(details->apparmor_profile) != 0)
+	    exit(EXIT_FAILURE);
+    }
+#endif
+
     debug_return;
 }
 
@@ -883,6 +952,17 @@ sudo_check_suid(const char *sudo)
     debug_decl(sudo_check_suid, SUDO_DEBUG_PCOMM);
 
     if (geteuid() != ROOT_UID) {
+#if defined(__linux__) && defined(PR_GET_NO_NEW_PRIVS)
+	/* The no_new_privs flag disables set-user-ID at execve(2) time. */
+	if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1) {
+	    sudo_warnx("%s", U_("The \"no new privileges\" flag is set, which "
+		"prevents sudo from running as root."));
+	    sudo_warnx("%s", U_("If sudo is running in a container, you may need"
+		" to adjust the container configuration to disable the flag."));
+	    exit(EXIT_FAILURE);
+	}
+#endif /* __linux__ && PR_GET_NO_NEW_PRIVS */
+
 	/* Search for sudo binary in PATH if not fully qualified. */
 	qualified = strchr(sudo, '/') != NULL;
 	if (!qualified) {
@@ -965,7 +1045,8 @@ done:
  * Returns wait status suitable for use with the wait(2) macros.
  */
 int
-run_command(struct command_details *details)
+run_command(struct command_details *command_details,
+    const struct user_details *user_details)
 {
     struct command_status cstat;
     int status = W_EXITCODE(1, 0);
@@ -974,20 +1055,33 @@ run_command(struct command_details *details)
     cstat.type = CMD_INVALID;
     cstat.val = 0;
 
-    sudo_execute(details, &cstat);
+    if (command_details->command == NULL) {
+	sudo_warnx("%s", U_("command not set by the security policy"));
+	debug_return_int(status);
+    }
+    if (command_details->argv == NULL) {
+	sudo_warnx("%s", U_("argv not set by the security policy"));
+	debug_return_int(status);
+    }
+    if (command_details->envp == NULL) {
+	sudo_warnx("%s", U_("envp not set by the security policy"));
+	debug_return_int(status);
+    }
+
+    sudo_execute(command_details, user_details, sudo_event_base, &cstat);
 
     switch (cstat.type) {
     case CMD_ERRNO:
 	/* exec_setup() or execve() returned an error. */
 	iolog_close(0, cstat.val);
-	policy_close(0, cstat.val);
+	policy_close(command_details->command, 0, cstat.val);
 	audit_close(SUDO_PLUGIN_EXEC_ERROR, cstat.val);
 	break;
     case CMD_WSTATUS:
 	/* Command ran, exited or was killed. */
 	status = cstat.val;
 	iolog_close(status, 0);
-	policy_close(status, 0);
+	policy_close(command_details->command, status, 0);
 	audit_close(SUDO_PLUGIN_WAIT_STATUS, cstat.val);
 	break;
     default:
@@ -1003,15 +1097,20 @@ run_command(struct command_details *details)
  * to consume.  Returns a NULL-terminated plugin-style array of pairs.
  */
 static char **
-format_plugin_settings(struct plugin_container *plugin,
-    struct sudo_settings *sudo_settings)
+format_plugin_settings(struct plugin_container *plugin)
 {
     size_t plugin_settings_size;
     struct sudo_debug_file *debug_file;
     struct sudo_settings *setting;
     char **plugin_settings;
-    unsigned int i = 0;
+    size_t i = 0;
     debug_decl(format_plugin_settings, SUDO_DEBUG_PCOMM);
+
+    /* We update the ticket entry by default. */
+    if (sudo_settings[ARG_IGNORE_TICKET].value == NULL &&
+	    sudo_settings[ARG_UPDATE_TICKET].value == NULL) {
+	sudo_settings[ARG_UPDATE_TICKET].value = "true";
+    }
 
     /* Determine sudo_settings array size (including plugin_path and NULL) */
     plugin_settings_size = 2;
@@ -1055,15 +1154,14 @@ format_plugin_settings(struct plugin_container *plugin,
 
     debug_return_ptr(plugin_settings);
 bad:
-    while (i--)
-	free(plugin_settings[i]);
+    while (i)
+	free(plugin_settings[--i]);
     free(plugin_settings);
     debug_return_ptr(NULL);
 }
 
 static void
-policy_open(struct sudo_settings *settings, char * const user_info[],
-    char * const user_env[])
+policy_open(void)
 {
     char **plugin_settings;
     const char *errstr = NULL;
@@ -1071,7 +1169,7 @@ policy_open(struct sudo_settings *settings, char * const user_info[],
     debug_decl(policy_open, SUDO_DEBUG_PCOMM);
 
     /* Convert struct sudo_settings to plugin_settings[] */
-    plugin_settings = format_plugin_settings(&policy_plugin, settings);
+    plugin_settings = format_plugin_settings(&policy_plugin);
     if (plugin_settings == NULL)
 	sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 
@@ -1084,11 +1182,11 @@ policy_open(struct sudo_settings *settings, char * const user_info[],
     case SUDO_API_MKVERSION(1, 1):
 	ok = policy_plugin.u.policy_1_0->open(policy_plugin.u.io_1_0->version,
 	    sudo_conversation_1_7, sudo_conversation_printf, plugin_settings,
-	    user_info, user_env);
+	    user_info, submit_envp);
 	break;
     default:
 	ok = policy_plugin.u.policy->open(SUDO_API_VERSION, sudo_conversation,
-	    sudo_conversation_printf, plugin_settings, user_info, user_env,
+	    sudo_conversation_printf, plugin_settings, user_info, submit_envp,
 	    policy_plugin.options, &errstr);
     }
 
@@ -1097,19 +1195,17 @@ policy_open(struct sudo_settings *settings, char * const user_info[],
     sudo_debug_set_active_instance(sudo_debug_instance);
 
     if (ok != 1) {
-	if (ok == -2)
-	    usage();
-	else {
+	    if (ok == -2)
+		usage();
 	    /* XXX - audit */
 	    sudo_fatalx("%s", U_("unable to initialize policy plugin"));
-	}
     }
 
     debug_return;
 }
 
 static void
-policy_close(int exit_status, int error_code)
+policy_close(const char *cmnd, int exit_status, int error_code)
 {
     debug_decl(policy_close, SUDO_DEBUG_PCOMM);
 
@@ -1127,9 +1223,9 @@ policy_close(int exit_status, int error_code)
 	policy_plugin.u.policy->close(exit_status, error_code);
 	sudo_debug_set_active_instance(sudo_debug_instance);
     } else if (error_code != 0) {
-	if (command_details.command != NULL) {
+	if (cmnd != NULL) {
 	    errno = error_code;
-	    sudo_warn(U_("unable to execute %s"), command_details.command);
+	    sudo_warn(U_("unable to execute %s"), cmnd);
 	}
     }
 
@@ -1154,10 +1250,9 @@ policy_show_version(int verbose)
     debug_return_int(ret);
 }
 
-static void
-policy_check(int argc, char * const argv[],
-    char *env_add[], char **command_info[], char **argv_out[],
-    char **user_env_out[])
+static bool
+policy_check(int argc, char * const argv[], char *env_add[],
+    char **command_info[], char **run_argv[], char **run_envp[])
 {
     const char *errstr = NULL;
     int ok;
@@ -1169,7 +1264,7 @@ policy_check(int argc, char * const argv[],
     }
     sudo_debug_set_active_instance(policy_plugin.debug_instance);
     ok = policy_plugin.u.policy->check_policy(argc, argv, env_add,
-	command_info, argv_out, user_env_out, &errstr);
+	command_info, run_argv, run_envp, &errstr);
     sudo_debug_set_active_instance(sudo_debug_instance);
     sudo_debug_printf(SUDO_DEBUG_INFO, "policy plugin returns %d (%s)",
 	ok, errstr ? errstr : "");
@@ -1189,28 +1284,20 @@ policy_check(int argc, char * const argv[],
 	    break;
 	case -2:
 	    usage();
-	    break;
+	    /* NOTREACHED */
 	}
-
-	/* Policy must be closed after auditing to avoid use after free. */
-	if (policy_plugin.u.policy->version >= SUDO_API_MKVERSION(1, 15))
-	    policy_close(0, 0);
-	audit_close(SUDO_PLUGIN_NO_STATUS, 0);
-	exit(EXIT_FAILURE); /* policy plugin printed error message */
+	debug_return_bool(false);
     }
-    audit_accept(policy_plugin.name, SUDO_POLICY_PLUGIN, *command_info,
-	*argv_out, *user_env_out);
-
-    debug_return;
+    debug_return_bool(audit_accept(policy_plugin.name, SUDO_POLICY_PLUGIN,
+	*command_info, *run_argv, *run_envp));
 }
 
-static void
-policy_list(int argc, char * const argv[], int verbose,
-    const char *user, char * const envp[])
+sudo_noreturn static void
+policy_list(int argc, char * const argv[], int verbose, const char *user)
 {
     const char *errstr = NULL;
     /* TODO: add list_user */
-    char * const command_info[] = {
+    const char * const command_info[] = {
 	"command=list",
 	NULL
     };
@@ -1228,33 +1315,33 @@ policy_list(int argc, char * const argv[], int verbose,
     switch (ok) {
     case 1:
 	audit_accept(policy_plugin.name, SUDO_POLICY_PLUGIN,
-	    command_info, argv, envp);
+	    (char **)command_info, argv, submit_envp);
 	break;
     case 0:
 	audit_reject(policy_plugin.name, SUDO_POLICY_PLUGIN,
 	    errstr ? errstr : _("command rejected by policy"),
-	    command_info);
+	    (char **)command_info);
 	break;
     default:
 	audit_error(policy_plugin.name, SUDO_POLICY_PLUGIN,
 	    errstr ? errstr : _("policy plugin error"),
-	    command_info);
+	    (char **)command_info);
 	break;
     }
 
     /* Policy must be closed after auditing to avoid use after free. */
     if (policy_plugin.u.policy->version >= SUDO_API_MKVERSION(1, 15))
-	policy_close(0, 0);
+	policy_close(NULL, 0, 0);
     audit_close(SUDO_PLUGIN_NO_STATUS, 0);
 
     exit(ok != 1);
 }
 
-static void
-policy_validate(char * const argv[], char * const envp[])
+sudo_noreturn static void
+policy_validate(char * const argv[])
 {
     const char *errstr = NULL;
-    char * const command_info[] = {
+    const char * const command_info[] = {
 	"command=validate",
 	NULL
     };
@@ -1271,30 +1358,30 @@ policy_validate(char * const argv[], char * const envp[])
 
     switch (ok) {
     case 1:
-	audit_accept(policy_plugin.name, SUDO_POLICY_PLUGIN, command_info,
-	    argv, envp);
+	audit_accept(policy_plugin.name, SUDO_POLICY_PLUGIN,
+	    (char **)command_info, argv, submit_envp);
 	break;
     case 0:
 	audit_reject(policy_plugin.name, SUDO_POLICY_PLUGIN,
 	    errstr ? errstr : _("command rejected by policy"),
-	    command_info);
+	    (char **)command_info);
 	break;
     default:
 	audit_error(policy_plugin.name, SUDO_POLICY_PLUGIN,
 	    errstr ? errstr : _("policy plugin error"),
-	    command_info);
+	    (char **)command_info);
 	break;
     }
 
     /* Policy must be closed after auditing to avoid use after free. */
     if (policy_plugin.u.policy->version >= SUDO_API_MKVERSION(1, 15))
-	policy_close(0, 0);
+	policy_close(NULL, 0, 0);
     audit_close(SUDO_PLUGIN_NO_STATUS, 0);
 
     exit(ok != 1);
 }
 
-static void
+sudo_noreturn static void
 policy_invalidate(int unlinkit)
 {
     debug_decl(policy_invalidate, SUDO_DEBUG_PCOMM);
@@ -1359,21 +1446,21 @@ policy_init_session(struct command_details *details)
 		details->info);
 	}
     }
+
 done:
     debug_return_int(ret);
 }
 
 static int
-iolog_open_int(struct plugin_container *plugin, struct sudo_settings *settings,
-    char * const user_info[], char * const command_info[],
-    int argc, char * const argv[], char * const user_env[], const char **errstr)
+iolog_open_int(struct plugin_container *plugin, char * const command_info[],
+    int argc, char * const argv[], char * const run_envp[], const char **errstr)
 {
     char **plugin_settings;
     int ret;
     debug_decl(iolog_open_int, SUDO_DEBUG_PCOMM);
 
     /* Convert struct sudo_settings to plugin_settings[] */
-    plugin_settings = format_plugin_settings(plugin, settings);
+    plugin_settings = format_plugin_settings(plugin);
     if (plugin_settings == NULL) {
 	sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 	debug_return_int(-1);
@@ -1387,17 +1474,17 @@ iolog_open_int(struct plugin_container *plugin, struct sudo_settings *settings,
     case SUDO_API_MKVERSION(1, 0):
 	ret = plugin->u.io_1_0->open(plugin->u.io_1_0->version,
 	    sudo_conversation_1_7, sudo_conversation_printf, plugin_settings,
-	    user_info, argc, argv, user_env);
+	    user_info, argc, argv, run_envp);
 	break;
     case SUDO_API_MKVERSION(1, 1):
 	ret = plugin->u.io_1_1->open(plugin->u.io_1_1->version,
 	    sudo_conversation_1_7, sudo_conversation_printf, plugin_settings,
-	    user_info, command_info, argc, argv, user_env);
+	    user_info, command_info, argc, argv, run_envp);
 	break;
     default:
 	ret = plugin->u.io->open(SUDO_API_VERSION, sudo_conversation,
 	    sudo_conversation_printf, plugin_settings, user_info, command_info,
-	    argc, argv, user_env, plugin->options, errstr);
+	    argc, argv, run_envp, plugin->options, errstr);
     }
 
     /* Stash plugin debug instance ID if set in open() function. */
@@ -1407,38 +1494,38 @@ iolog_open_int(struct plugin_container *plugin, struct sudo_settings *settings,
     debug_return_int(ret);
 }
 
-static void
-iolog_open(struct sudo_settings *settings, char * const user_info[],
-    char * const command_info[], int argc, char * const argv[],
-    char * const user_env[])
+static bool
+iolog_open(char * const command_info[], int argc, char * const argv[],
+    char * const run_envp[])
 {
     struct plugin_container *plugin, *next;
     const char *errstr = NULL;
     debug_decl(iolog_open, SUDO_DEBUG_PCOMM);
 
-    /* XXX - iolog_open should audit errors */
     TAILQ_FOREACH_SAFE(plugin, &io_plugins, entries, next) {
-	int ok = iolog_open_int(plugin, settings, user_info,
-	    command_info, argc, argv, user_env, &errstr);
+	int ok = iolog_open_int(plugin, command_info, argc, argv, run_envp,
+	    &errstr);
 	switch (ok) {
 	case 1:
 	    break;
 	case 0:
 	    /* I/O plugin asked to be disabled, remove and free. */
-	    /* XXX - audit */
 	    unlink_plugin(&io_plugins, plugin);
 	    break;
 	case -2:
 	    usage();
-	    break;
+	    /* NOTREACHED */
 	default:
-	    /* XXX - audit error */
-	    sudo_fatalx(U_("error initializing I/O plugin %s"),
+	    sudo_warnx(U_("error initializing I/O plugin %s"),
 		plugin->name);
+	    audit_error(plugin->name, SUDO_IO_PLUGIN,
+		errstr ? errstr : _("error initializing I/O plugin"),
+		command_info);
+	    debug_return_bool(false);
 	}
     }
 
-    debug_return;
+    debug_return_bool(true);
 }
 
 static void
@@ -1468,17 +1555,15 @@ iolog_close(int exit_status, int error_code)
 }
 
 static void
-iolog_show_version(int verbose, struct sudo_settings *settings,
-    char * const user_info[], int argc, char * const argv[],
-    char * const user_env[])
+iolog_show_version(int verbose, int argc, char * const argv[],
+    char * const envp[])
 {
     const char *errstr = NULL;
     struct plugin_container *plugin;
     debug_decl(iolog_show_version, SUDO_DEBUG_PCOMM);
 
     TAILQ_FOREACH(plugin, &io_plugins, entries) {
-	int ok = iolog_open_int(plugin, settings, user_info, NULL,
-	    argc, argv, user_env, &errstr);
+	int ok = iolog_open_int(plugin, NULL, argc, argv, envp, &errstr);
 	if (ok != -1) {
 	    sudo_debug_set_active_instance(plugin->debug_instance);
 	    if (plugin->u.io->show_version != NULL) {
@@ -1537,16 +1622,14 @@ unlink_plugin(struct plugin_container_list *plugin_list,
 }
 
 static int
-audit_open_int(struct plugin_container *plugin, struct sudo_settings *settings,
-    char * const user_info[], int submit_optind, char * const submit_argv[],
-    char * const submit_envp[], const char **errstr)
+audit_open_int(struct plugin_container *plugin, const char **errstr)
 {
     char **plugin_settings;
     int ret;
     debug_decl(audit_open_int, SUDO_DEBUG_PCOMM);
 
     /* Convert struct sudo_settings to plugin_settings[] */
-    plugin_settings = format_plugin_settings(plugin, settings);
+    plugin_settings = format_plugin_settings(plugin);
     if (plugin_settings == NULL) {
 	sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 	debug_return_int(-1);
@@ -1565,16 +1648,14 @@ audit_open_int(struct plugin_container *plugin, struct sudo_settings *settings,
 }
 
 static void
-audit_open(struct sudo_settings *settings, char * const user_info[],
-    int submit_optind, char * const submit_argv[], char * const submit_envp[])
+audit_open(void)
 {
     struct plugin_container *plugin, *next;
     const char *errstr = NULL;
     debug_decl(audit_open, SUDO_DEBUG_PCOMM);
 
     TAILQ_FOREACH_SAFE(plugin, &audit_plugins, entries, next) {
-	int ok = audit_open_int(plugin, settings, user_info,
-	    submit_optind, submit_argv, submit_envp, &errstr);
+	int ok = audit_open_int(plugin, &errstr);
 	switch (ok) {
 	case 1:
 	    break;
@@ -1584,7 +1665,7 @@ audit_open(struct sudo_settings *settings, char * const user_info[],
 	    break;
 	case -2:
 	    usage();
-	    break;
+	    /* NOTREACHED */
 	default:
 	    /* TODO: pass error message to other audit plugins */
 	    sudo_fatalx(U_("error initializing audit plugin %s"),
@@ -1636,12 +1717,13 @@ audit_show_version(int verbose)
  * Error from plugin or front-end.
  * The error will not be sent to plugin source, if specified.
  */
-static void
+static bool
 audit_error2(struct plugin_container *source, const char *plugin_name,
     unsigned int plugin_type, const char *audit_msg, char * const command_info[])
 {
     struct plugin_container *plugin;
     const char *errstr = NULL;
+    bool ret = true;
     int ok;
     debug_decl(audit_error2, SUDO_DEBUG_PCOMM);
 
@@ -1667,10 +1749,11 @@ audit_error2(struct plugin_container *source, const char *plugin_name,
 		plugin->name, ok);
 	    sudo_warnx(U_("%s: unable to log error event%s%s"),
 		plugin->name, errstr ? ": " : "", errstr ? errstr : "");
+	    ret = false;
 	}
     }
 
-    debug_return;
+    debug_return_bool(ret);
 }
 
 /*
@@ -1678,7 +1761,7 @@ audit_error2(struct plugin_container *source, const char *plugin_name,
  * See command_info[] for additional info.
  * XXX - actual environment may be updated by policy_init_session().
  */
-static void
+bool
 audit_accept(const char *plugin_name, unsigned int plugin_type,
     char * const command_info[], char * const run_argv[],
     char * const run_envp[])
@@ -1703,26 +1786,26 @@ audit_accept(const char *plugin_name, unsigned int plugin_type,
 	    sudo_warnx(U_("%s: unable to log accept event%s%s"),
 		plugin->name, errstr ? ": " : "", errstr ? errstr : "");
 
-	    /* Notify other audit plugins and exit. */
+	    /* Notify other audit plugins and return. */
 	    audit_error2(plugin, plugin->name, SUDO_AUDIT_PLUGIN,
 		errstr ? errstr : _("audit plugin error"), command_info);
-	    audit_close(SUDO_PLUGIN_NO_STATUS, 0);
-	    exit(EXIT_FAILURE);
+	    debug_return_bool(false);
 	}
     }
 
-    debug_return;
+    debug_return_bool(true);
 }
 
 /*
  * Command rejected by policy or I/O plugin.
  */
-void
+bool
 audit_reject(const char *plugin_name, unsigned int plugin_type,
     const char *audit_msg, char * const command_info[])
 {
     struct plugin_container *plugin;
     const char *errstr = NULL;
+    bool ret = true;
     int ok;
     debug_decl(audit_reject, SUDO_DEBUG_PCOMM);
 
@@ -1744,26 +1827,28 @@ audit_reject(const char *plugin_name, unsigned int plugin_type,
 	    /* Notify other audit plugins. */
 	    audit_error2(plugin, plugin->name, SUDO_AUDIT_PLUGIN,
 		errstr ? errstr : _("audit plugin error"), command_info);
+
+	    ret = false;
+	    break;
 	}
     }
 
-    debug_return;
+    debug_return_bool(ret);
 }
 
 /*
  * Error from plugin or front-end.
  */
-void
+bool
 audit_error(const char *plugin_name, unsigned int plugin_type,
     const char *audit_msg, char * const command_info[])
 {
-    audit_error2(NULL, plugin_name, plugin_type, audit_msg, command_info);
+    return audit_error2(NULL, plugin_name, plugin_type, audit_msg,
+	command_info);
 }
 
 static int
-approval_open_int(struct plugin_container *plugin,
-    struct sudo_settings *settings, char * const user_info[],
-    int submit_optind, char * const submit_argv[], char * const submit_envp[])
+approval_open_int(struct plugin_container *plugin)
 {
     char **plugin_settings;
     const char *errstr = NULL;
@@ -1771,7 +1856,7 @@ approval_open_int(struct plugin_container *plugin,
     debug_decl(approval_open_int, SUDO_DEBUG_PCOMM);
 
     /* Convert struct sudo_settings to plugin_settings[] */
-    plugin_settings = format_plugin_settings(plugin, settings);
+    plugin_settings = format_plugin_settings(plugin);
     if (plugin_settings == NULL)
 	sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 
@@ -1793,7 +1878,7 @@ approval_open_int(struct plugin_container *plugin,
 	break;
     case -2:
 	usage();
-	break;
+	/* NOTREACHED */
     default:
 	/* XXX - audit */
 	sudo_fatalx(U_("error initializing approval plugin %s"),
@@ -1804,9 +1889,7 @@ approval_open_int(struct plugin_container *plugin,
 }
 
 static void
-approval_show_version(int verbose, struct sudo_settings *settings,
-    char * const user_info[], int submit_optind, char * const submit_argv[],
-    char * const submit_envp[])
+approval_show_version(int verbose)
 {
     struct plugin_container *plugin, *next;
     int ok;
@@ -1819,8 +1902,7 @@ approval_show_version(int verbose, struct sudo_settings *settings,
 	if (plugin->u.approval->show_version == NULL)
 	    continue;
 
-	ok = approval_open_int(plugin, settings, user_info, submit_optind,
-	    submit_argv, submit_envp);
+	ok = approval_open_int(plugin);
 	if (ok == 1) {
 	    /* Return value of show_version currently ignored. */
 	    sudo_debug_set_active_instance(plugin->debug_instance);
@@ -1839,10 +1921,8 @@ approval_show_version(int verbose, struct sudo_settings *settings,
  * This is a "one-shot" plugin that has no open/close and is only
  * called if the policy plugin accepts the command first.
  */
-static void
-approval_check(struct sudo_settings *settings, char * const user_info[],
-    int submit_optind, char * const submit_argv[], char * const submit_envp[],
-    char * const command_info[], char * const run_argv[],
+bool
+approval_check(char * const command_info[], char * const run_argv[],
     char * const run_envp[])
 {
     struct plugin_container *plugin, *next;
@@ -1851,14 +1931,13 @@ approval_check(struct sudo_settings *settings, char * const user_info[],
     debug_decl(approval_check, SUDO_DEBUG_PCOMM);
 
     /*
-     * Approval plugin us only open for the life of the check() call.
+     * Approval plugin is only open for the life of the check() call.
      */
     TAILQ_FOREACH_SAFE(plugin, &approval_plugins, entries, next) {
 	if (plugin->u.approval->check == NULL)
 	    continue;
 
-	ok = approval_open_int(plugin, settings, user_info, submit_optind,
-	    submit_argv, submit_envp);
+	ok = approval_open_int(plugin);
 	if (ok != 1)
 	    continue;
 
@@ -1876,8 +1955,9 @@ approval_check(struct sudo_settings *settings, char * const user_info[],
 		command_info);
 	    break;
 	case 1:
-	    audit_accept(plugin->name, SUDO_APPROVAL_PLUGIN, command_info,
-		run_argv, run_envp);
+	    if (!audit_accept(plugin->name, SUDO_APPROVAL_PLUGIN, command_info,
+		    run_argv, run_envp))
+		ok = -1;
 	    break;
 	case -1:
 	    audit_error(plugin->name, SUDO_APPROVAL_PLUGIN,
@@ -1886,7 +1966,6 @@ approval_check(struct sudo_settings *settings, char * const user_info[],
 	    break;
 	case -2:
 	    usage();
-	    break;
 	}
 
 	/* Close approval plugin now that errstr has been consumed. */
@@ -1896,16 +1975,11 @@ approval_check(struct sudo_settings *settings, char * const user_info[],
 	    sudo_debug_set_active_instance(sudo_debug_instance);
 	}
 
-	/* On error, close policy and audit plugins then exit. */
-	if (ok != 1) {
-	    if (policy_plugin.u.policy->version >= SUDO_API_MKVERSION(1, 15))
-		policy_close(0, EPERM);
-	    audit_close(SUDO_PLUGIN_NO_STATUS, 0);
-	    exit(EXIT_FAILURE); /* approval plugin printed error message */
-	}
+	if (ok != 1)
+	    debug_return_bool(false);
     }
 
-    debug_return;
+    debug_return_bool(true);
 }
 
 static void

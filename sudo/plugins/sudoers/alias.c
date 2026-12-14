@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: ISC
  *
- * Copyright (c) 2004-2005, 2007-2019
+ * Copyright (c) 2004-2005, 2007-2021, 2023
  *	Todd C. Miller <Todd.Miller@sudo.ws>
  *
  * Permission to use, copy, modify, and distribute this software for any
@@ -34,8 +34,8 @@
 #include <string.h>
 #include <errno.h>
 
-#include "sudoers.h"
-#include "redblack.h"
+#include <sudoers.h>
+#include <redblack.h>
 #include <gram.h>
 
 /*
@@ -66,7 +66,8 @@ alias_compare(const void *v1, const void *v2)
  * alias to mark it as unused.
  */
 struct alias *
-alias_get(struct sudoers_parse_tree *parse_tree, const char *name, int type)
+alias_get(const struct sudoers_parse_tree *parse_tree, const char *name,
+    short type)
 {
     struct alias key;
     struct rbnode *node;
@@ -113,8 +114,9 @@ alias_put(struct alias *a)
  * Returns true on success and false on failure, setting errno.
  */
 bool
-alias_add(struct sudoers_parse_tree *parse_tree, char *name, int type,
-    char *file, int line, int column, struct member *members)
+alias_add(struct sudoers_parse_tree *parse_tree, char *name,
+    short type, char *file, int line, int column,
+    struct member *members)
 {
     struct alias *a;
     debug_decl(alias_add, SUDOERS_DEBUG_ALIAS);
@@ -127,22 +129,29 @@ alias_add(struct sudoers_parse_tree *parse_tree, char *name, int type,
     a = calloc(1, sizeof(*a));
     if (a == NULL)
 	debug_return_bool(false);
+
+    /* Only set elements used by alias_compare() in case there is a dupe. */
     a->name = name;
     a->type = type;
-    /* a->used = false; */
-    a->file = rcstr_addref(file);
-    a->line = line;
-    a->column = column;
-    HLTQ_TO_TAILQ(&a->members, members, entries);
     switch (rbinsert(parse_tree->aliases, a, NULL)) {
     case 1:
-	alias_free(a);
+	free(a);
 	errno = EEXIST;
 	debug_return_bool(false);
     case -1:
-	alias_free(a);
+	free(a);
 	debug_return_bool(false);
     }
+
+    /*
+     * It is now safe to fill in the rest of the alias.  We do this last
+     * since it modifies "file" (adds a ref) and "members" (tailq conversion).
+     */
+    /* a->used = false; */
+    a->file = sudo_rcstr_addref(file);
+    a->line = line;
+    a->column = column;
+    HLTQ_TO_TAILQ(&a->members, members, entries);
     debug_return_bool(true);
 }
 
@@ -168,29 +177,31 @@ alias_apply_func(void *v1, void *v2)
 /*
  * Apply a function to each alias entry and pass in a cookie.
  */
-void
+bool
 alias_apply(struct sudoers_parse_tree *parse_tree,
     int (*func)(struct sudoers_parse_tree *, struct alias *, void *),
     void *cookie)
 {
     struct alias_apply_closure closure;
+    bool ret = true;
     debug_decl(alias_apply, SUDOERS_DEBUG_ALIAS);
 
     if (parse_tree->aliases != NULL) {
 	closure.parse_tree = parse_tree;
 	closure.func = func;
 	closure.cookie = cookie;
-	rbapply(parse_tree->aliases, alias_apply_func, &closure, inorder);
+	if (rbapply(parse_tree->aliases, alias_apply_func, &closure, inorder) != 0)
+	    ret = false;
     }
 
-    debug_return;
+    debug_return_bool(ret);
 }
 
 /*
  * Returns true if there are no aliases in the parse_tree, else false.
  */
 bool
-no_aliases(struct sudoers_parse_tree *parse_tree)
+no_aliases(const struct sudoers_parse_tree *parse_tree)
 {
     debug_decl(no_aliases, SUDOERS_DEBUG_ALIAS);
     debug_return_bool(parse_tree->aliases == NULL ||
@@ -208,7 +219,7 @@ alias_free(void *v)
 
     if (a != NULL) {
 	free(a->name);
-	rcstr_delref(a->file);
+	sudo_rcstr_delref(a->file);
 	free_members(&a->members);
 	free(a);
     }
@@ -220,14 +231,15 @@ alias_free(void *v)
  * Find the named alias, remove it from the tree and return it.
  */
 struct alias *
-alias_remove(struct sudoers_parse_tree *parse_tree, char *name, int type)
+alias_remove(struct sudoers_parse_tree *parse_tree, const char *name,
+    short type)
 {
     struct rbnode *node;
     struct alias key;
     debug_decl(alias_remove, SUDOERS_DEBUG_ALIAS);
 
     if (parse_tree->aliases != NULL) {
-	key.name = name;
+	key.name = (char *)name;
 	key.type = type;
 	if ((node = rbfind(parse_tree->aliases, &key)) != NULL)
 	    debug_return_ptr(rbdelete(parse_tree->aliases, node));
@@ -254,7 +266,7 @@ free_aliases(struct rbtree *aliases)
 }
 
 const char *
-alias_type_to_string(int alias_type)
+alias_type_to_string(short alias_type)
 {
     return alias_type == HOSTALIAS ? "Host_Alias" :
 	alias_type == CMNDALIAS ? "Cmnd_Alias" :
@@ -269,7 +281,7 @@ alias_type_to_string(int alias_type)
  */
 static bool
 alias_remove_recursive(struct sudoers_parse_tree *parse_tree, char *name,
-    int type, struct rbtree *freelist)
+    short type, struct rbtree *freelist)
 {
     struct member *m;
     struct alias *a;
@@ -291,7 +303,7 @@ alias_remove_recursive(struct sudoers_parse_tree *parse_tree, char *name,
 
 static int
 alias_find_used_members(struct sudoers_parse_tree *parse_tree,
-    struct member_list *members, int atype, struct rbtree *used_aliases)
+    struct member_list *members, short atype, struct rbtree *used_aliases)
 {
     struct member *m;
     int errors = 0;
@@ -346,25 +358,25 @@ alias_find_used(struct sudoers_parse_tree *parse_tree, struct rbtree *used_alias
     TAILQ_FOREACH(d, &parse_tree->defaults, entries) {
 	switch (d->type) {
 	    case DEFAULTS_HOST:
-		errors += alias_find_used_members(parse_tree, d->binding,
-		    HOSTALIAS, used_aliases);
+		errors += alias_find_used_members(parse_tree,
+		    &d->binding->members, HOSTALIAS, used_aliases);
 		break;
 	    case DEFAULTS_USER:
-		errors += alias_find_used_members(parse_tree, d->binding,
-		    USERALIAS, used_aliases);
+		errors += alias_find_used_members(parse_tree,
+		    &d->binding->members, USERALIAS, used_aliases);
 		break;
 	    case DEFAULTS_RUNAS:
-		errors += alias_find_used_members(parse_tree, d->binding,
-		    RUNASALIAS, used_aliases);
+		errors += alias_find_used_members(parse_tree,
+		    &d->binding->members, RUNASALIAS, used_aliases);
 		break;
 	    case DEFAULTS_CMND:
-		errors += alias_find_used_members(parse_tree, d->binding,
-		    CMNDALIAS, used_aliases);
+		errors += alias_find_used_members(parse_tree,
+		    &d->binding->members, CMNDALIAS, used_aliases);
 		break;
 	    default:
 		break;
 	}
     }
 
-    debug_return_int(errors ? false : true);
+    debug_return_bool(errors ? false : true);
 }

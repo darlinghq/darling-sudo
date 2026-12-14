@@ -25,10 +25,10 @@
 
 #include <pwd.h>
 #include <signal.h>
-#include "pathnames.h"
+#include <pathnames.h>
 
 static int
-_sudo_printf_default(int msg_type, const char *fmt, ...)
+_sudo_printf_default(int msg_type, const char * restrict fmt, ...)
 {
     FILE *fp = stdout;
     FILE *ttyfp = NULL;
@@ -67,13 +67,6 @@ struct PythonContext py_ctx = {
 };
 
 
-int
-py_is_sudo_log_available(void)
-{
-    debug_decl(py_is_sudo_log_available, PYTHON_DEBUG_INTERNAL);
-    debug_return_int(py_ctx.sudo_log != &_sudo_printf_default);
-}
-
 char *
 py_join_str_list(PyObject *py_str_list, const char *separator)
 {
@@ -104,7 +97,7 @@ cleanup:
     debug_return_str(result);
 }
 
-char *
+static char *
 py_create_traceback_string(PyObject *py_traceback)
 {
     debug_decl(py_create_traceback_string, PYTHON_DEBUG_INTERNAL);
@@ -212,7 +205,7 @@ py_str_array_from_tuple(PyObject *py_tuple)
     Py_ssize_t tuple_size = PyTuple_Size(py_tuple);
 
     // we need an extra 0 at the end
-    char **result = calloc(Py_SSIZE2SIZE(tuple_size) + 1, sizeof(char*));
+    char **result = calloc((size_t)tuple_size + 1, sizeof(char *));
     if (result == NULL) {
         debug_return_ptr(NULL);
     }
@@ -238,11 +231,11 @@ py_str_array_from_tuple(PyObject *py_tuple)
 }
 
 PyObject *
-py_tuple_get(PyObject *py_tuple, Py_ssize_t index, PyTypeObject *expected_type)
+py_tuple_get(PyObject *py_tuple, Py_ssize_t idx, PyTypeObject *expected_type)
 {
     debug_decl(py_tuple_get, PYTHON_DEBUG_INTERNAL);
 
-    PyObject *py_item = PyTuple_GetItem(py_tuple, index);
+    PyObject *py_item = PyTuple_GetItem(py_tuple, idx);
     if (py_item == NULL) {
         debug_return_ptr(NULL);
     }
@@ -250,7 +243,7 @@ py_tuple_get(PyObject *py_tuple, Py_ssize_t index, PyTypeObject *expected_type)
     if (!PyObject_TypeCheck(py_item, expected_type)) {
         PyErr_Format(PyExc_ValueError, "Value error: tuple element %d should "
                                        "be a '%s' (but it is '%s')",
-                     index, expected_type->tp_name, Py_TYPENAME(py_item));
+                     idx, expected_type->tp_name, Py_TYPENAME(py_item));
         debug_return_ptr(NULL);
     }
 
@@ -295,17 +288,40 @@ py_create_string_rep(PyObject *py_object)
     if (py_string != NULL) {
         const char *bytes = PyUnicode_AsUTF8(py_string);
         if (bytes != NULL) {
-            result = strdup(bytes);
+	    /*
+	     * Convert from old format w/ numeric value to new without it.
+	     * Old: (<DEBUG.ERROR: 2>, 'ERROR level debug message')
+	     * New: (DEBUG.ERROR, 'ERROR level debug message')
+	     */
+	    if (bytes[0] == '(' && bytes[1] == '<') {
+		const char *colon = strchr(bytes + 2, ':');
+		if (colon != NULL && colon[1] == ' ') {
+		    const char *cp = colon + 2;
+		    while (isdigit((unsigned char)*cp))
+			cp++;
+		    if (cp[0] == '>' && (cp[1] == ',' || cp[1] == '\0')) {
+			bytes += 2;
+			if (asprintf(&result, "(%.*s%s", (int)(colon - bytes),
+				bytes, cp + 1) == -1) {
+			    result = NULL;
+			    goto done;
+			}
+		    }
+		}
+	    }
+	    if (result == NULL)
+		result = strdup(bytes);
         }
     }
 
+done:
     Py_XDECREF(py_string);
     debug_return_ptr(result);
 }
 
 static void
 _py_debug_python_function(const char *class_name, const char *function_name, const char *message,
-                          PyObject *py_args, PyObject *py_kwargs, int subsystem_id)
+                          PyObject *py_args, PyObject *py_kwargs, unsigned int subsystem_id)
 {
     debug_decl_vars(_py_debug_python_function, subsystem_id);
 
@@ -324,8 +340,11 @@ _py_debug_python_function(const char *class_name, const char *function_name, con
 		}
 	    }
             args_str = py_create_string_rep(py_args);
-            if (py_args_sorted != NULL)
-                Py_DECREF(py_args_sorted);
+	    if (args_str != NULL && strncmp(args_str, "RC.", 3) == 0) {
+		/* Strip leading RC. to match python 3.10 behavior. */
+		memmove(args_str, args_str + 3, strlen(args_str + 3) + 1);
+	    }
+	    Py_XDECREF(py_args_sorted);
         }
         if (py_kwargs != NULL) {
             /* Sort by key for consistent output on Python < 3.6 */
@@ -339,13 +358,12 @@ _py_debug_python_function(const char *class_name, const char *function_name, con
 		}
 	    }
             kwargs_str = py_create_string_rep(py_kwargs);
-            if (py_kwargs_sorted != NULL)
-                Py_DECREF(py_kwargs_sorted);
+	    Py_XDECREF(py_kwargs_sorted);
         }
 
-        sudo_debug_printf(SUDO_DEBUG_DIAG, "%s.%s %s: %s %s\n", class_name,
+        sudo_debug_printf(SUDO_DEBUG_DIAG, "%s.%s %s: %s%s%s\n", class_name,
                           function_name, message, args_str ? args_str : "()",
-                          kwargs_str ? kwargs_str : "");
+                          kwargs_str ? " " : "", kwargs_str ? kwargs_str : "");
         free(args_str);
         free(kwargs_str);
     }
@@ -353,7 +371,8 @@ _py_debug_python_function(const char *class_name, const char *function_name, con
 
 void
 py_debug_python_call(const char *class_name, const char *function_name,
-                     PyObject *py_args, PyObject *py_kwargs, int subsystem_id)
+                     PyObject *py_args, PyObject *py_kwargs,
+                     unsigned int subsystem_id)
 {
     debug_decl_vars(py_debug_python_call, subsystem_id);
 
@@ -377,7 +396,7 @@ py_debug_python_call(const char *class_name, const char *function_name,
 
 void
 py_debug_python_result(const char *class_name, const char *function_name,
-                       PyObject *py_result, int subsystem_id)
+                       PyObject *py_result, unsigned int subsystem_id)
 {
     if (py_result == NULL) {
         debug_decl_vars(py_debug_python_result, subsystem_id);
@@ -503,20 +522,20 @@ py_object_get_optional_attr_string(PyObject *py_object, const char *attr_name)
     return value;
 }
 
-long long
+long
 py_object_get_optional_attr_number(PyObject *py_object, const char *attr_name)
 {
     PyObject *py_value = py_object_get_optional_attr(py_object, attr_name, NULL);
     if (py_value == NULL)
         return -1;
 
-    long long value = PyLong_AsLongLong(py_value);
+    long value = PyLong_AsLong(py_value);
     Py_CLEAR(py_value);
     return value;
 }
 
 void
-py_object_set_attr_number(PyObject *py_object, const char *attr_name, long long number)
+py_object_set_attr_number(PyObject *py_object, const char *attr_name, long number)
 {
     PyObject *py_number = PyLong_FromLong(number);
     if (py_number == NULL)

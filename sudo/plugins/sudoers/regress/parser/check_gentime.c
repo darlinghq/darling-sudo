@@ -25,15 +25,15 @@
 
 #define SUDO_ERROR_WRAP 0
 
-#include "sudo_compat.h"
-#include "sudo_util.h"
-#include "sudoers_debug.h"
-#include "parse.h"
+#include <sudo_compat.h>
+#include <sudo_util.h>
+#include <sudoers_debug.h>
+#include <parse.h>
 
 sudo_dso_public int main(int argc, char *argv[]);
 
 const struct gentime_test {
-    char *gentime;
+    const char *gentime;
     time_t unixtime;
 } tests[] = {
     { "199412161032ZZ", -1 },
@@ -59,13 +59,26 @@ int
 main(int argc, char *argv[])
 {
     const int ntests = nitems(tests);
-    int i, errors = 0;
+    int ch, i, errors = 0;
     time_t result;
 
     initprogname(argc > 0 ? argv[0] : "check_gentime");
 
+    while ((ch = getopt(argc, argv, "v")) != -1) {
+	switch (ch) {
+	case 'v':
+	    /* ignored */
+	    break;
+	default:
+	    fprintf(stderr, "usage: %s [-v]\n", getprogname());
+	    return EXIT_FAILURE;
+	}
+    }
+    argc -= optind;
+    argv += optind;
+
     /* Do local time tests in Eastern Standard Time. */
-    putenv("TZ=EST5EST5");
+    putenv((char *)"TZ=EST5EST5");
     tzset();
 
     for (i = 0; i < ntests; i++) {
@@ -77,7 +90,9 @@ main(int argc, char *argv[])
 	    errors++;
 	}
     }
-    printf("check_gentime: %d tests run, %d errors, %d%% success rate\n",
-	ntests, errors, (ntests - errors) * 100 / ntests);
+    if (ntests != 0) {
+	printf("%s: %d tests run, %d errors, %d%% success rate\n",
+	    getprogname(), ntests, errors, (ntests - errors) * 100 / ntests);
+    }
     exit(errors);
 }

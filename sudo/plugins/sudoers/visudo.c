@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: ISC
  *
- * Copyright (c) 1996, 1998-2005, 2007-2018
+ * Copyright (c) 1996, 1998-2005, 2007-2023
  *	Todd C. Miller <Todd.Miller@sudo.ws>
  *
  * Permission to use, copy, modify, and distribute this software for any
@@ -60,23 +60,26 @@
 #ifdef HAVE_GETOPT_LONG
 # include <getopt.h>
 # else
-# include "compat/getopt.h"
+# include <compat/getopt.h>
 #endif /* HAVE_GETOPT_LONG */
 
-#include "sudoers.h"
-#include "interfaces.h"
-#include "redblack.h"
-#include "sudoers_version.h"
-#include "sudo_conf.h"
+#include <sudoers.h>
+#include <interfaces.h>
+#include <redblack.h>
+#include <sudoers_version.h>
+#include <sudo_conf.h>
 #include <gram.h>
 
 struct sudoersfile {
     TAILQ_ENTRY(sudoersfile) entries;
-    char *path;
-    char *tpath;
-    bool modified;
-    bool doedit;
-    int fd;
+    char *opath;	/* original path we opened */
+    char *dpath;	/* destination path to write to */
+    char *tpath;	/* editor temporary file path */
+    bool created;	/* true if visudo created a new sudoers file */
+    bool modified;	/* true if the user modified the file */
+    bool doedit;	/* true when editing (not just checking) sudoers */
+    int fd;		/* fd of the original file (if it exists) */
+    int errorline;	/* line number when there is a syntax error */
 };
 TAILQ_HEAD(sudoersfile_list, sudoersfile);
 
@@ -85,36 +88,38 @@ TAILQ_HEAD(sudoersfile_list, sudoersfile);
  */
 static void quit(int);
 static int whatnow(void);
-static int check_aliases(bool strict, bool quiet);
 static char *get_editor(int *editor_argc, char ***editor_argv);
-static bool check_syntax(const char *, bool, bool, bool);
+static bool check_syntax(struct sudoers_context *ctx, const char *, bool, bool);
 static bool edit_sudoers(struct sudoersfile *, char *, int, char **, int);
-static bool install_sudoers(struct sudoersfile *, bool);
+static bool install_sudoers(struct sudoersfile *, bool, bool);
+static bool visudo_track_error(const struct sudoers_context *ctx, const char *file, int line, int column, const char * restrict fmt, va_list args);
 static int print_unused(struct sudoers_parse_tree *, struct alias *, void *);
-static bool reparse_sudoers(char *, int, char **, bool, bool);
-static int run_command(char *, char **);
-static void parse_sudoers_options(void);
+static bool reparse_sudoers(struct sudoers_context *ctx, char *, int, char **);
+static int run_command(const char *, char *const *);
+static void parse_sudoers_options(struct sudoers_context *ctx);
 static void setup_signals(void);
-static void help(void) __attribute__((__noreturn__));
-static void usage(int);
 static void visudo_cleanup(void);
-
-extern void get_hostname(void);
-extern void sudoersrestart(FILE *);
+sudo_noreturn static void export_sudoers(const char *infile, const char *outfile);
+sudo_noreturn static void help(void);
+sudo_noreturn static void usage(void);
 
 /*
  * Globals
  */
-struct sudo_user sudo_user;
-struct passwd *list_pw;
+static const char *path_sudoers = _PATH_SUDOERS;
 static struct sudoersfile_list sudoerslist = TAILQ_HEAD_INITIALIZER(sudoerslist);
 static bool checkonly;
-static const char short_opts[] =  "cf:hqsVx:";
+static bool edit_includes = true;
+static unsigned int errors;
+static const char short_opts[] =  "cf:hIOPqsVx:";
 static struct option long_opts[] = {
     { "check",		no_argument,		NULL,	'c' },
     { "export",		required_argument,	NULL,	'x' },
     { "file",		required_argument,	NULL,	'f' },
     { "help",		no_argument,		NULL,	'h' },
+    { "no-includes",	no_argument,		NULL,	'I' },
+    { "owner",		no_argument,		NULL,	'O' },
+    { "perms",		no_argument,		NULL,	'P' },
     { "quiet",		no_argument,		NULL,	'q' },
     { "strict",		no_argument,		NULL,	's' },
     { "version",	no_argument,		NULL,	'V' },
@@ -126,11 +131,12 @@ sudo_dso_public int main(int argc, char *argv[]);
 int
 main(int argc, char *argv[])
 {
+    struct sudoers_context ctx = SUDOERS_CONTEXT_INITIALIZER;
     struct sudoersfile *sp;
     char *editor, **editor_argv;
     const char *export_path = NULL;
     int ch, oldlocale, editor_argc, exitcode = 0;
-    bool quiet, strict, fflag;
+    bool use_perms, use_owner, fflag;
     debug_decl(main, SUDOERS_DEBUG_MAIN);
 
 #if defined(SUDO_DEVEL) && defined(__OpenBSD__)
@@ -148,29 +154,27 @@ main(int argc, char *argv[])
     textdomain("sudoers");
 
     if (argc < 1)
-	usage(1);
+	usage();
 
-    /* Register fatal/fatalx callback. */
+    /* Register callbacks. */
     sudo_fatal_callback_register(visudo_cleanup);
-
-    /* Set sudoers locale callback. */
-    sudo_defs_table[I_SUDOERS_LOCALE].callback = sudoers_locale_callback;
+    set_callbacks();
 
     /* Read debug and plugin sections of sudo.conf. */
     if (sudo_conf_read(NULL, SUDO_CONF_DEBUG|SUDO_CONF_PLUGINS) == -1)
-	exit(EXIT_FAILURE);
+	return EXIT_FAILURE;
 
     /* Initialize the debug subsystem. */
     if (!sudoers_debug_register(getprogname(), sudo_conf_debug_files(getprogname())))
-	exit(EXIT_FAILURE);
+	return EXIT_FAILURE;
 
     /* Parse sudoers plugin options, if any. */
-    parse_sudoers_options();
+    parse_sudoers_options(&ctx);
 
     /*
      * Arg handling.
      */
-    checkonly = fflag = quiet = strict = false;
+    fflag = use_owner = use_perms = false;
     while ((ch = getopt_long(argc, argv, short_opts, long_opts, NULL)) != -1) {
 	switch (ch) {
 	    case 'V':
@@ -183,23 +187,32 @@ main(int argc, char *argv[])
 		checkonly = true;	/* check mode */
 		break;
 	    case 'f':
-		sudoers_file = optarg;	/* sudoers file path */
+		path_sudoers = optarg;
 		fflag = true;
 		break;
 	    case 'h':
 		help();
+		/* NOTREACHED */
+	    case 'I':
+		edit_includes = false;
+		break;
+	    case 'O':
+		use_owner = true;	/* check/set owner */
+		break;
+	    case 'P':
+		use_perms = true;	/* check/set perms */
 		break;
 	    case 's':
-		strict = true;		/* strict mode */
+		ctx.parser_conf.strict = 2;
 		break;
 	    case 'q':
-		quiet = true;		/* quiet mode */
+		ctx.parser_conf.verbose = 0;
 		break;
 	    case 'x':
 		export_path = optarg;
 		break;
 	    default:
-		usage(1);
+		usage();
 	}
     }
     argc -= optind;
@@ -212,44 +225,59 @@ main(int argc, char *argv[])
     case 1:
 	/* Only accept sudoers file if no -f was specified. */
 	if (!fflag) {
-	    sudoers_file = *argv;
+	    path_sudoers = *argv;
 	    fflag = true;
 	}
 	break;
     default:
-	usage(1);
+	usage();
+    }
+
+    if (fflag) {
+	/* Looser owner/permission checks for an uninstalled sudoers file. */
+	if (!use_owner) {
+	    ctx.parser_conf.sudoers_uid = (uid_t)-1;
+	    ctx.parser_conf.sudoers_gid = (gid_t)-1;
+	}
+	if (!use_perms)
+	    ctx.parser_conf.sudoers_mode |= S_IWUSR;
+    } else {
+	/* Check/set owner and mode for installed sudoers file. */
+	use_owner = true;
+	use_perms = true;
     }
 
     if (export_path != NULL) {
 	/* Backward compatibility for the time being. */
-	sudo_warnx("%s",
-	    U_("the -x option will be removed in a future release"));
-	sudo_warnx("%s",
-	    U_("please consider using the cvtsudoers utility instead"));
-	execlp("cvtsudoers", "cvtsudoers", "-f", "json", "-o", export_path,
-	    sudoers_file, (char *)0);
-	sudo_fatal(U_("unable to execute %s"), "cvtsudoers");
+	export_sudoers(path_sudoers, export_path);
     }
 
-    /* Mock up a fake sudo_user struct. */
-    user_cmnd = user_base = "";
+    /* Mock up a fake struct sudoers_user_context. */
+    ctx.user.cmnd = ctx.user.cmnd_base = strdup("true");
+    if (ctx.user.cmnd == NULL)
+	sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
     if (geteuid() == 0) {
 	const char *user = getenv("SUDO_USER");
 	if (user != NULL && *user != '\0')
-	    sudo_user.pw = sudo_getpwnam(user);
+	    ctx.user.pw = sudo_getpwnam(user);
     }
-    if (sudo_user.pw == NULL) {
-	if ((sudo_user.pw = sudo_getpwuid(getuid())) == NULL)
+    if (ctx.user.pw == NULL) {
+	if ((ctx.user.pw = sudo_getpwuid(getuid())) == NULL)
 	    sudo_fatalx(U_("you do not exist in the %s database"), "passwd");
     }
-    get_hostname();
+    if (!sudoers_sethost(&ctx, NULL, NULL))
+	return EXIT_FAILURE;
+
+    /* Hook the sudoers parser to track files with parse errors. */
+    sudoers_error_hook = visudo_track_error;
 
     /* Setup defaults data structures. */
     if (!init_defaults())
 	sudo_fatalx("%s", U_("unable to initialize sudoers default values"));
 
     if (checkonly) {
-	exitcode = check_syntax(sudoers_file, quiet, strict, fflag) ? 0 : 1;
+	exitcode = check_syntax(&ctx, path_sudoers, use_owner, use_perms)
+	    ? 0 : 1;
 	goto done;
     }
 
@@ -257,13 +285,14 @@ main(int argc, char *argv[])
      * Parse the existing sudoers file(s) to highlight any existing
      * errors and to pull in editor and env_editor conf values.
      */
-    if ((sudoersin = open_sudoers(sudoers_file, true, NULL)) == NULL)
-	exit(EXIT_FAILURE);
-    init_parser(sudoers_file, quiet, true);
+    ctx.parser_conf.sudoers_path = path_sudoers;
+    init_parser(&ctx, NULL);
+    if ((sudoersin = open_sudoers(path_sudoers, &sudoers, true, NULL)) == NULL)
+	return EXIT_FAILURE;
     sudoers_setlocale(SUDOERS_LOCALE_SUDOERS, &oldlocale);
     (void) sudoersparse();
-    (void) update_defaults(&parsed_policy, NULL,
-	SETDEF_GENERIC|SETDEF_HOST|SETDEF_USER, quiet);
+    (void) update_defaults(&ctx, &parsed_policy, NULL,
+	SETDEF_GENERIC|SETDEF_HOST|SETDEF_USER, !ctx.parser_conf.verbose);
     sudoers_setlocale(oldlocale, NULL);
 
     editor = get_editor(&editor_argc, &editor_argv);
@@ -276,8 +305,8 @@ main(int argc, char *argv[])
 	if (!sp->doedit)
 	    continue;
 	if (sp != TAILQ_FIRST(&sudoerslist)) {
-	    printf(_("press return to edit %s: "), sp->path);
-	    while ((ch = getchar()) != EOF && ch != '\n')
+	    printf(_("press return to edit %s: "), sp->opath);
+	    while ((ch = getchar()) != EOF && ch != '\r' && ch != '\n')
 		    continue;
 	}
 	edit_sudoers(sp, editor, editor_argc, editor_argv, -1);
@@ -287,25 +316,56 @@ main(int argc, char *argv[])
      * Check edited files for a parse error, re-edit any that fail
      * and install the edited files as needed.
      */
-    if (reparse_sudoers(editor, editor_argc, editor_argv, strict, quiet)) {
+    if (reparse_sudoers(&ctx, editor, editor_argc, editor_argv)) {
 	TAILQ_FOREACH(sp, &sudoerslist, entries) {
-	    (void) install_sudoers(sp, fflag);
+	    if (!install_sudoers(sp, use_owner, use_perms)) {
+		if (sp->tpath != NULL) {
+		    sudo_warnx(U_("contents of edit session left in %s"),
+			sp->tpath);
+		    free(sp->tpath);
+		    sp->tpath = NULL;
+		}
+		exitcode = 1;
+	    }
 	}
     }
     free(editor);
 
 done:
+    sudoers_ctx_free(&ctx);
     sudo_debug_exit_int(__func__, __FILE__, __LINE__, sudo_debug_subsys, exitcode);
-    exit(exitcode);
+    return exitcode;
+}
+
+static bool
+visudo_track_error(const struct sudoers_context *ctx, const char *file,
+    int line, int column, const char * restrict fmt, va_list args)
+{
+    struct sudoersfile *sp;
+    debug_decl(visudo_track_error, SUDOERS_DEBUG_UTIL);
+
+    TAILQ_FOREACH(sp, &sudoerslist, entries) {
+	if (sp->errorline > 0)
+	    continue;		/* preserve the first error */
+
+	if (strcmp(file, sp->opath) == 0 ||
+		(sp->tpath != NULL && strcmp(file, sp->tpath) == 0)) {
+	    sp->errorline = line;
+	    break;
+	}
+    }
+    errors++;
+
+    debug_return_bool(true);
 }
 
 static char *
 get_editor(int *editor_argc, char ***editor_argv)
 {
     char *editor_path = NULL, **allowlist = NULL;
-    const char *env_editor;
-    static char *files[] = { "+1", "sudoers" };
-    unsigned int allowlist_len = 0;
+    const char *env_editor = NULL;
+    static const char *files[] = { "+1", "sudoers" };
+    size_t allowlist_len = 0;
     debug_decl(get_editor, SUDOERS_DEBUG_UTIL);
 
     /* Build up editor allowlist from def_editor unless env_editor is set. */
@@ -332,19 +392,23 @@ get_editor(int *editor_argc, char ***editor_argv)
 	allowlist[allowlist_len] = NULL;
     }
 
-    editor_path = find_editor(2, files, editor_argc, editor_argv, allowlist,
-	&env_editor, true);
+    editor_path = find_editor(2, (char **)files, editor_argc, editor_argv,
+	allowlist, &env_editor);
     if (editor_path == NULL) {
 	if (def_env_editor && env_editor != NULL) {
 	    /* We are honoring $EDITOR so this is a fatal error. */
-	    sudo_fatalx(U_("specified editor (%s) doesn't exist"), env_editor);
+	    if (errno == ENOENT) {
+		sudo_warnx(U_("specified editor (%s) doesn't exist"),
+		    env_editor);
+	    }
+	    exit(EXIT_FAILURE);
 	}
 	sudo_fatalx(U_("no editor found (editor path = %s)"), def_editor);
     }
 
     if (allowlist != NULL) {
-	while (allowlist_len--)
-	    free(allowlist[allowlist_len]);
+	while (allowlist_len)
+	    free(allowlist[--allowlist_len]);
 	free(allowlist);
     }
 
@@ -356,21 +420,23 @@ get_editor(int *editor_argc, char ***editor_argv)
  * If an entry starts with '*' the tail end of the string is matched.
  * No other wild cards are supported.
  */
-static char *lineno_editors[] = {
-    "ex",
-    "nex",
-    "vi",
-    "nvi",
-    "vim",
-    "elvis",
+static const char *lineno_editors[] = {
     "*macs",
-    "mg",
-    "vile",
-    "jove",
-    "pico",
-    "nano",
     "ee",
+    "elvis",
+    "ex",
     "joe",
+    "jove",
+    "mg",
+    "nano",
+    "nex",
+    "nvi",
+    "nvim",
+    "o",
+    "pico",
+    "vi",
+    "vile",
+    "vim",
     "zile",
     NULL
 };
@@ -382,15 +448,11 @@ static char *lineno_editors[] = {
 static bool
 editor_supports_plus(const char *editor)
 {
-    const char *editor_base = strrchr(editor, '/');
-    const char *cp;
-    char **av;
+    const char *cp, *editor_base;
+    const char **av;
     debug_decl(editor_supports_plus, SUDOERS_DEBUG_UTIL);
 
-    if (editor_base != NULL)
-	editor_base++;
-    else
-	editor_base = editor;
+    editor_base = sudo_basename(editor);
     if (*editor_base == 'r')
 	editor_base++;
 
@@ -429,26 +491,26 @@ edit_sudoers(struct sudoersfile *sp, char *editor, int editor_argc,
     debug_decl(edit_sudoers, SUDOERS_DEBUG_UTIL);
 
     if (fstat(sp->fd, &sb) == -1)
-	sudo_fatal(U_("unable to stat %s"), sp->path);
+	sudo_fatal(U_("unable to stat %s"), sp->opath);
     orig_size = sb.st_size;
     mtim_get(&sb, orig_mtim);
 
     /* Create the temp file if needed and set timestamp. */
     if (sp->tpath == NULL) {
-	if (asprintf(&sp->tpath, "%s.tmp", sp->path) == -1)
+	if (asprintf(&sp->tpath, "%s.tmp", sp->dpath) == -1)
 	    sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
-	tfd = open(sp->tpath, O_WRONLY|O_CREAT|O_TRUNC, S_IRWXU|S_IRUSR);
+	tfd = open(sp->tpath, O_WRONLY|O_CREAT|O_TRUNC, S_IRUSR|S_IWUSR);
 	if (tfd < 0)
 	    sudo_fatal("%s", sp->tpath);
 
-	/* Copy sp->path -> sp->tpath and reset the mtime. */
+	/* Copy sp->opath -> sp->tpath and reset the mtime. */
 	if (orig_size != 0) {
 	    char buf[4096], lastch = '\0';
 	    ssize_t nread;
 
 	    (void) lseek(sp->fd, (off_t)0, SEEK_SET);
 	    while ((nread = read(sp->fd, buf, sizeof(buf))) > 0) {
-		if (write(tfd, buf, nread) != nread)
+		if (write(tfd, buf, (size_t)nread) != nread)
 		    sudo_fatal("%s", U_("write error"));
 		lastch = buf[nread - 1];
 	    }
@@ -479,9 +541,9 @@ edit_sudoers(struct sudoersfile *sp, char *editor, int editor_argc,
 	(void)snprintf(linestr, sizeof(linestr), "+%d", lineno);
 	editor_argv[ac++] = linestr; // -V507
     }
-    editor_argv[ac++] = "--";
+    editor_argv[ac++] = (char *)"--";
     editor_argv[ac++] = sp->tpath;
-    editor_argv[ac++] = NULL;
+    editor_argv[ac] = NULL;
 
     /*
      * Do the edit:
@@ -502,21 +564,21 @@ edit_sudoers(struct sudoersfile *sp, char *editor, int editor_argc,
 	/*
 	 * Check for zero length sudoers file.
 	 */
-	if (stat(sp->tpath, &sb) < 0) {
+	if (stat(sp->tpath, &sb) == -1) {
 	    sudo_warnx(U_("unable to stat temporary file (%s), %s unchanged"),
-		sp->tpath, sp->path);
+		sp->tpath, sp->opath);
 	    goto done;
 	}
 	if (sb.st_size == 0 && orig_size != 0) {
 	    /* Avoid accidental zeroing of main sudoers file. */
 	    if (sp == TAILQ_FIRST(&sudoerslist)) {
 		sudo_warnx(U_("zero length temporary file (%s), %s unchanged"),
-		    sp->tpath, sp->path);
+		    sp->tpath, sp->opath);
 		goto done;
 	    }
 	}
     } else {
-	sudo_warnx(U_("editor (%s) failed, %s unchanged"), editor, sp->path);
+	sudo_warnx(U_("editor (%s) failed, %s unchanged"), editor, sp->opath);
 	goto done;
     }
 
@@ -535,10 +597,21 @@ edit_sudoers(struct sudoersfile *sp, char *editor, int editor_argc,
     /*
      * If modified in this edit session, mark as modified.
      */
-    if (modified)
+    if (modified) {
 	sp->modified = modified;
-    else
+    } else {
+	/*
+	 * If visudo created a new, zero-length file that the user did
+	 * not modify, remove it as long as it is the main sudoers file.
+	 * We must retain new files created via a @include directive
+	 * to avoid a parse error, even if they are empty.
+	 */
+	if (sp->created && orig_size == 0) {
+	    if (sp == TAILQ_FIRST(&sudoerslist))
+		unlink(sp->dpath);
+	}
 	sudo_warnx(U_("%s unchanged"), sp->tpath);
+    }
 
     ret = true;
 done:
@@ -547,30 +620,19 @@ done:
 
 /*
  * Check Defaults and Alias entries.
- * Sets parse_error on error and errorfile/errorlineno if possible.
+ * On error, visudo_track_error() will set the line number in sudoerslist.
  */
 static void
-check_defaults_and_aliases(bool strict, bool quiet)
+check_defaults_and_aliases(struct sudoers_context *ctx)
 {
+    const bool quiet = !ctx->parser_conf.verbose;
+    const bool strict = ctx->parser_conf.strict > 1;
     debug_decl(check_defaults_and_aliases, SUDOERS_DEBUG_UTIL);
 
     if (!check_defaults(&parsed_policy, quiet)) {
-	struct defaults *d;
-	rcstr_delref(errorfile);
-	errorfile = NULL;
-	errorlineno = -1;
-	/* XXX - should edit all files with errors */
-	TAILQ_FOREACH(d, &parsed_policy.defaults, entries) {
-	    if (d->error) {
-		/* Defaults parse error, set errorfile/errorlineno. */
-		errorfile = rcstr_addref(d->file);
-		errorlineno = d->line;
-		break;
-	    }
-	}
 	parse_error = true;
     }
-    if (check_aliases(strict, quiet) != 0) {
+    if (check_aliases(&parsed_policy, strict, quiet, print_unused) != 0) {
 	parse_error = true;
     }
     debug_return;
@@ -580,8 +642,8 @@ check_defaults_and_aliases(bool strict, bool quiet)
  * Parse sudoers after editing and re-edit any ones that caused a parse error.
  */
 static bool
-reparse_sudoers(char *editor, int editor_argc, char **editor_argv,
-    bool strict, bool quiet)
+reparse_sudoers(struct sudoers_context *ctx, char *editor, int editor_argc,
+    char **editor_argv)
 {
     struct sudoersfile *sp, *last;
     FILE *fp;
@@ -591,17 +653,19 @@ reparse_sudoers(char *editor, int editor_argc, char **editor_argv,
     /*
      * Parse the edited sudoers files.
      */
+    errors = 0;
     while ((sp = TAILQ_FIRST(&sudoerslist)) != NULL) {
 	last = TAILQ_LAST(&sudoerslist, sudoersfile_list);
 	fp = fopen(sp->tpath, "r+");
 	if (fp == NULL)
 	    sudo_fatalx(U_("unable to re-open temporary file (%s), %s unchanged."),
-		sp->tpath, sp->path);
+		sp->tpath, sp->opath);
 
 	/* Clean slate for each parse */
 	if (!init_defaults())
 	    sudo_fatalx("%s", U_("unable to initialize sudoers default values"));
-	init_parser(sp->path, quiet, true);
+	init_parser(ctx, sp->opath);
+	sp->errorline = -1;
 
 	/* Parse the sudoers temp file(s) */
 	sudoersrestart(fp);
@@ -610,15 +674,12 @@ reparse_sudoers(char *editor, int editor_argc, char **editor_argv,
 	    sudo_warnx(U_("unable to parse temporary file (%s), unknown error"),
 		sp->tpath);
 	    parse_error = true;
-	    rcstr_delref(errorfile);
-	    if ((errorfile = rcstr_dup(sp->path)) == NULL)
-		sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
 	}
 	fclose(sudoersin);
 	if (!parse_error) {
-	    (void) update_defaults(&parsed_policy, NULL,
+	    parse_error = !update_defaults(ctx, &parsed_policy, NULL,
 		SETDEF_GENERIC|SETDEF_HOST|SETDEF_USER, true);
-	    check_defaults_and_aliases(strict, quiet);
+	    check_defaults_and_aliases(ctx);
 	}
 	sudoers_setlocale(oldlocale, NULL);
 
@@ -637,16 +698,10 @@ reparse_sudoers(char *editor, int editor_argc, char **editor_argv,
 	    default:
 		/* Edit file with the parse error */
 		TAILQ_FOREACH(sp, &sudoerslist, entries) {
-		    if (errorfile == NULL || strcmp(sp->path, errorfile) == 0) {
+		    if (errors == 0 || sp->errorline > 0) {
 			edit_sudoers(sp, editor, editor_argc, editor_argv,
-			    errorlineno);
-			if (errorfile != NULL)
-			    break;
+			    sp->errorline);
 		    }
-		}
-		if (errorfile != NULL && sp == NULL) {
-		    sudo_fatalx(U_("internal error, unable to find %s in list!"),
-			sudoers);
 		}
 		break;
 	    }
@@ -656,8 +711,8 @@ reparse_sudoers(char *editor, int editor_argc, char **editor_argv,
 	if ((sp = TAILQ_NEXT(last, entries)) != NULL) {
 	    bool modified = false;
 	    do {
-		printf(_("press return to edit %s: "), sp->path);
-		while ((ch = getchar()) != EOF && ch != '\n')
+		printf(_("press return to edit %s: "), sp->opath);
+		while ((ch = getchar()) != EOF && ch != '\r' && ch != '\n')
 			continue;
 		edit_sudoers(sp, editor, editor_argc, editor_argv, -1);
 		if (sp->modified)
@@ -682,33 +737,38 @@ reparse_sudoers(char *editor, int editor_argc, char **editor_argv,
  * move it into place.  Returns true on success, else false.
  */
 static bool
-install_sudoers(struct sudoersfile *sp, bool oldperms)
+install_sudoers(struct sudoersfile *sp, bool set_owner, bool set_mode)
 {
     struct stat sb;
     bool ret = false;
     debug_decl(install_sudoers, SUDOERS_DEBUG_UTIL);
 
-    if (sp->tpath == NULL)
+    if (sp->tpath == NULL) {
+	ret = true;
 	goto done;
+    }
 
     if (!sp->modified) {
 	/*
 	 * No changes but fix owner/mode if needed.
 	 */
 	(void) unlink(sp->tpath);
-	if (!oldperms && fstat(sp->fd, &sb) != -1) {
-	    if (sb.st_uid != sudoers_uid || sb.st_gid != sudoers_gid) {
-		if (chown(sp->path, sudoers_uid, sudoers_gid) != 0) {
-		    sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_ERRNO,
-			"%s: unable to chown %d:%d %s", __func__,
-			(int)sudoers_uid, (int)sudoers_gid, sp->path);
+	if (fstat(sp->fd, &sb) == 0) {
+	    if (set_owner) {
+		if (sb.st_uid != sudoers_file_uid() || sb.st_gid != sudoers_file_gid()) {
+		    if (chown(sp->opath, sudoers_file_uid(), sudoers_file_gid()) != 0) {
+			sudo_warn(U_("unable to set (uid, gid) of %s to (%u, %u)"),
+			    sp->opath, (unsigned int)sudoers_file_uid(),
+			    (unsigned int)sudoers_file_gid());
+		    }
 		}
 	    }
-	    if ((sb.st_mode & ACCESSPERMS) != sudoers_mode) {
-		if (chmod(sp->path, sudoers_mode) != 0) {
-		    sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_ERRNO,
-			"%s: unable to chmod 0%o %s", __func__,
-			(int)sudoers_mode, sp->path);
+	    if (set_mode) {
+		if ((sb.st_mode & ACCESSPERMS) != sudoers_file_mode()) {
+		    if (chmod(sp->opath, sudoers_file_mode()) != 0) {
+			sudo_warn(U_("unable to change mode of %s to 0%o"),
+			    sp->opath, (unsigned int)sudoers_file_mode());
+		    }
 		}
 	    }
 	}
@@ -717,72 +777,71 @@ install_sudoers(struct sudoersfile *sp, bool oldperms)
     }
 
     /*
-     * Change mode and ownership of temp file so when
-     * we move it to sp->path things are kosher.
+     * Change mode and ownership of temp file before moving it into place
+     * to avoid a race condition.
      */
-    if (oldperms) {
-	/* Use perms of the existing file.  */
+    if (!set_owner || !set_mode) {
+	/* Preserve owner/perms of the existing file.  */
 	if (fstat(sp->fd, &sb) == -1)
-	    sudo_fatal(U_("unable to stat %s"), sp->path);
+	    sudo_fatal(U_("unable to stat %s"), sp->opath);
+    }
+    if (set_owner) {
+	if (chown(sp->tpath, sudoers_file_uid(), sudoers_file_gid()) != 0) {
+	    sudo_warn(U_("unable to set (uid, gid) of %s to (%u, %u)"),
+		sp->tpath, (unsigned int)sudoers_file_uid(),
+		(unsigned int)sudoers_file_gid());
+	    goto done;
+	}
+    } else {
 	if (chown(sp->tpath, sb.st_uid, sb.st_gid) != 0) {
 	    sudo_warn(U_("unable to set (uid, gid) of %s to (%u, %u)"),
 		sp->tpath, (unsigned int)sb.st_uid, (unsigned int)sb.st_gid);
 	}
+    }
+    if (set_mode) {
+	if (chmod(sp->tpath, sudoers_file_mode()) != 0) {
+	    sudo_warn(U_("unable to change mode of %s to 0%o"), sp->tpath,
+		(unsigned int)sudoers_file_mode());
+	    goto done;
+	}
+    } else {
 	if (chmod(sp->tpath, sb.st_mode & ACCESSPERMS) != 0) {
 	    sudo_warn(U_("unable to change mode of %s to 0%o"), sp->tpath,
 		(unsigned int)(sb.st_mode & ACCESSPERMS));
-	}
-    } else {
-	if (chown(sp->tpath, sudoers_uid, sudoers_gid) != 0) {
-	    sudo_warn(U_("unable to set (uid, gid) of %s to (%u, %u)"),
-		sp->tpath, (unsigned int)sudoers_uid,
-		(unsigned int)sudoers_gid);
-	    goto done;
-	}
-	if (chmod(sp->tpath, sudoers_mode) != 0) {
-	    sudo_warn(U_("unable to change mode of %s to 0%o"), sp->tpath,
-		(unsigned int)sudoers_mode);
-	    goto done;
 	}
     }
 
     /*
      * Now that we know sp->tpath parses correctly, it needs to be
-     * rename(2)'d to sp->path.  If the rename(2) fails we try using
-     * mv(1) in case sp->tpath and sp->path are on different file systems.
+     * rename(2)'d to sp->dpath.  If the rename(2) fails we try using
+     * mv(1) in case sp->tpath and sp->dpath are on different file systems.
      */
-    if (rename(sp->tpath, sp->path) == 0) {
+    if (rename(sp->tpath, sp->dpath) == 0) {
 	free(sp->tpath);
 	sp->tpath = NULL;
     } else {
 	if (errno == EXDEV) {
 	    char *av[4];
 	    sudo_warnx(U_("%s and %s not on the same file system, using mv to rename"),
-	      sp->tpath, sp->path);
+	      sp->tpath, sp->dpath);
 
 	    /* Build up argument vector for the command */
-	    if ((av[0] = strrchr(_PATH_MV, '/')) != NULL)
-		av[0]++;
-	    else
-		av[0] = _PATH_MV;
+	    av[0] = sudo_basename(_PATH_MV);
 	    av[1] = sp->tpath;
-	    av[2] = sp->path;
+	    av[2] = sp->dpath;
 	    av[3] = NULL;
 
 	    /* And run it... */
-	    if (run_command(_PATH_MV, av)) {
+	    if (run_command(_PATH_MV, av) != 0) {
 		sudo_warnx(U_("command failed: '%s %s %s', %s unchanged"),
-		    _PATH_MV, sp->tpath, sp->path, sp->path);
-		(void) unlink(sp->tpath);
-		free(sp->tpath);
-		sp->tpath = NULL;
+		    _PATH_MV, sp->tpath, sp->dpath, sp->opath);
 		goto done;
 	    }
 	    free(sp->tpath);
 	    sp->tpath = NULL;
 	} else {
-	    sudo_warn(U_("error renaming %s, %s unchanged"), sp->tpath, sp->path);
-	    (void) unlink(sp->tpath);
+	    sudo_warn(U_("error renaming %s, %s unchanged"), sp->tpath,
+		sp->opath);
 	    goto done;
 	}
     }
@@ -804,7 +863,7 @@ whatnow(void)
     for (;;) {
 	(void) fputs(_("What now? "), stdout);
 	choice = getchar();
-	for (c = choice; c != '\n' && c != EOF;)
+	for (c = choice; c != '\r' && c != '\n' && c != EOF;)
 	    c = getchar();
 
 	switch (choice) {
@@ -849,7 +908,7 @@ setup_signals(void)
 }
 
 static int
-run_command(char *path, char **argv)
+run_command(const char *path, char *const *argv)
 {
     int status;
     pid_t pid, rv;
@@ -858,13 +917,11 @@ run_command(char *path, char **argv)
     switch (pid = sudo_debug_fork()) {
 	case -1:
 	    sudo_fatal(U_("unable to execute %s"), path);
-	    break;	/* NOTREACHED */
 	case 0:
 	    closefrom(STDERR_FILENO + 1);
 	    execv(path, argv);
 	    sudo_warn(U_("unable to run %s"), path);
 	    _exit(127);
-	    break;	/* NOTREACHED */
     }
 
     for (;;) {
@@ -881,26 +938,33 @@ run_command(char *path, char **argv)
 }
 
 static bool
-check_owner(const char *path, bool quiet)
+check_file(struct sudoers_context *ctx, const char *path, bool check_owner,
+    bool check_mode)
 {
     struct stat sb;
     bool ok = true;
-    debug_decl(check_owner, SUDOERS_DEBUG_UTIL);
+    debug_decl(check_file, SUDOERS_DEBUG_UTIL);
 
     if (stat(path, &sb) == 0) {
-	if (sb.st_uid != sudoers_uid || sb.st_gid != sudoers_gid) {
-	    ok = false;
-	    if (!quiet) {
-		fprintf(stderr,
-		    _("%s: wrong owner (uid, gid) should be (%u, %u)\n"),
-		    path, (unsigned int)sudoers_uid, (unsigned int)sudoers_gid);
+	if (check_owner) {
+	    if (sb.st_uid != sudoers_file_uid() || sb.st_gid != sudoers_file_gid()) {
+		ok = false;
+		if (ctx->parser_conf.verbose) {
+		    fprintf(stderr,
+			_("%s: wrong owner (uid, gid) should be (%u, %u)\n"),
+			path, (unsigned int)sudoers_file_uid(),
+			(unsigned int)sudoers_file_gid());
 		}
+	    }
 	}
-	if ((sb.st_mode & ALLPERMS) != sudoers_mode) {
-	    ok = false;
-	    if (!quiet) {
-		fprintf(stderr, _("%s: bad permissions, should be mode 0%o\n"),
-		    path, (unsigned int)sudoers_mode);
+	if (check_mode) {
+	    if ((sb.st_mode & ALLPERMS) != sudoers_file_mode()) {
+		ok = false;
+		if (ctx->parser_conf.verbose) {
+		    fprintf(stderr,
+			_("%s: bad permissions, should be mode 0%o\n"),
+			path, (unsigned int)sudoers_file_mode());
+		}
 	    }
 	}
     }
@@ -908,36 +972,38 @@ check_owner(const char *path, bool quiet)
 }
 
 static bool
-check_syntax(const char *file, bool quiet, bool strict, bool oldperms)
+check_syntax(struct sudoers_context *ctx, const char *path, bool check_owner,
+    bool check_mode)
 {
     bool ok = false;
-    int oldlocale;
+    int fd, oldlocale;
+    char fname[PATH_MAX];
     debug_decl(check_syntax, SUDOERS_DEBUG_UTIL);
 
-    if (strcmp(file, "-") == 0) {
+    if (strcmp(path, "-") == 0) {
 	sudoersin = stdin;
-	file = "stdin";
-    } else if ((sudoersin = fopen(file, "r")) == NULL) {
-	if (!quiet)
-	    sudo_warn(U_("unable to open %s"), file);
-	goto done;
+	(void)strlcpy(fname, "stdin", sizeof(fname));
+    } else {
+	fd = sudo_open_conf_path(path, fname, sizeof(fname), NULL);
+	if (fd == -1 || (sudoersin = fdopen(fd, "r")) == NULL) {
+	    if (ctx->parser_conf.verbose)
+		sudo_warn(U_("unable to open %s"), fname);
+	    if (fd != -1)
+		close(fd);
+	    goto done;
+	}
     }
-    if (!init_defaults())
-	sudo_fatalx("%s", U_("unable to initialize sudoers default values"));
-    init_parser(file, quiet, true);
+    init_parser(ctx, fname);
     sudoers_setlocale(SUDOERS_LOCALE_SUDOERS, &oldlocale);
     if (sudoersparse() && !parse_error) {
-	if (!quiet)
-	    sudo_warnx(U_("failed to parse %s file, unknown error"), file);
+	if (ctx->parser_conf.verbose)
+	    sudo_warnx(U_("failed to parse %s file, unknown error"), fname);
 	parse_error = true;
-	rcstr_delref(errorfile);
-	if ((errorfile = rcstr_dup(file)) == NULL)
-	    sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
     }
     if (!parse_error) {
-	(void) update_defaults(&parsed_policy, NULL,
+	parse_error = !update_defaults(ctx, &parsed_policy, NULL,
 	    SETDEF_GENERIC|SETDEF_HOST|SETDEF_USER, true);
-	check_defaults_and_aliases(strict, quiet);
+	check_defaults_and_aliases(ctx);
     }
     sudoers_setlocale(oldlocale, NULL);
     ok = !parse_error;
@@ -946,16 +1012,16 @@ check_syntax(const char *file, bool quiet, bool strict, bool oldperms)
 	struct sudoersfile *sp;
 
 	/* Parsed OK, check mode and owner. */
-	if (oldperms || check_owner(file, quiet)) {
-	    if (!quiet)
-		(void) printf(_("%s: parsed OK\n"), file);
+	if (check_file(ctx, fname, check_owner, check_mode)) {
+	    if (ctx->parser_conf.verbose)
+		(void) printf(_("%s: parsed OK\n"), fname);
 	} else {
 	    ok = false;
 	}
 	TAILQ_FOREACH(sp, &sudoerslist, entries) {
-	    if (oldperms || check_owner(sp->path, quiet)) {
-		if (!quiet)
-		    (void) printf(_("%s: parsed OK\n"), sp->path);
+	    if (check_file(ctx, sp->opath, check_owner, check_mode)) {
+		if (ctx->parser_conf.verbose)
+		    (void) printf(_("%s: parsed OK\n"), sp->opath);
 	    } else {
 		ok = false;
 	    }
@@ -974,10 +1040,10 @@ lock_sudoers(struct sudoersfile *entry)
 
     if (!sudo_lock_file(entry->fd, SUDO_TLOCK)) {
 	if (errno == EAGAIN || errno == EWOULDBLOCK) {
-	    sudo_warnx(U_("%s busy, try again later"), entry->path);
+	    sudo_warnx(U_("%s busy, try again later"), entry->opath);
 	    debug_return_bool(false);
 	}
-	sudo_warn(U_("unable to lock %s"), entry->path);
+	sudo_warn(U_("unable to lock %s"), entry->opath);
 	(void) fputs(_("Edit anyway? [y/N]"), stdout);
 	ch = getchar();
 	if (tolower(ch) != 'y')
@@ -993,37 +1059,83 @@ lock_sudoers(struct sudoersfile *entry)
 static struct sudoersfile *
 new_sudoers(const char *path, bool doedit)
 {
+    const char *cp, *ep, *path_end;
     struct sudoersfile *entry;
     struct stat sb;
-    int open_flags;
+    size_t len;
+    int fd = -1;
     debug_decl(new_sudoersfile, SUDOERS_DEBUG_UTIL);
 
-    if (checkonly)
-	open_flags = O_RDONLY;
-    else
-	open_flags = O_RDWR | O_CREAT;
-
+    /* We always write to the first file in the colon-separated path. */
+    len = strcspn(path, ":");
     entry = calloc(1, sizeof(*entry));
-    if (entry == NULL || (entry->path = strdup(path)) == NULL)
+    if (entry == NULL || (entry->dpath = strndup(path, len)) == NULL)
 	sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
-    /* entry->tpath = NULL; */
-    /* entry->modified = false; */
-    entry->doedit = doedit;
-    entry->fd = open(entry->path, open_flags, sudoers_mode);
-    if (entry->fd == -1 || fstat(entry->fd, &sb) == -1) {
-	sudo_warn("%s", entry->path);
+
+    /* Open the first file found in the colon-separated path. */
+    path_end = path + strlen(path);
+    for (cp = sudo_strsplit(path, path_end, ":", &ep);
+	cp != NULL; cp = sudo_strsplit(NULL, path_end, ":", &ep)) {
+
+	char fname[PATH_MAX];
+	len = (size_t)(ep - cp);
+	if (len >= sizeof(fname)) {
+	    errno = ENAMETOOLONG;
+	    break;
+	}
+	memcpy(fname, cp, len);
+	fname[len] = '\0';
+
+	/* Open in write mode for file locking. */
+	fd = open(fname, checkonly ? O_RDONLY : O_RDWR);
+	if (fd != -1) {
+	    /* Store the path we actually opened. */
+	    if ((entry->opath = strdup(fname)) == NULL) {
+		sudo_fatalx(U_("%s: %s"), __func__,
+		    U_("unable to allocate memory"));
+	    }
+	    break;
+	}
+
+	/* If the file exists but we can't open it, that is a fatal error. */
+	if (errno != ENOENT) {
+	    sudo_warn("%s", fname);
+	    goto bad;
+	}
+    }
+    if (fd == -1) {
+	if (!checkonly) {
+	    /* No sudoers file, create the destination file for editing. */
+	    fd = open(entry->dpath, O_RDWR|O_CREAT, sudoers_file_mode());
+	    entry->created = true;
+	}
+	if (fd == -1) {
+	    sudo_warn("%s", entry->dpath);
+	    goto bad;
+	}
+	entry->opath = entry->dpath;
+    }
+    if (fstat(fd, &sb) == -1) {
+	sudo_warn("%s", entry->opath);
 	goto bad;
     }
     if (!S_ISREG(sb.st_mode)) {
-	sudo_warnx(U_("%s is not a regular file"), entry->path);
+	sudo_warnx(U_("%s is not a regular file"), entry->opath);
 	goto bad;
     }
+    entry->fd = fd;
+    /* entry->tpath = NULL; */
+    /* entry->modified = false; */
+    entry->doedit = doedit;
     if (!checkonly && !lock_sudoers(entry))
 	goto bad;
     debug_return_ptr(entry);
 bad:
-    if (entry->fd != -1)
-	close(entry->fd);
+    if (fd != -1)
+	close(fd);
+    if (entry->opath != entry->dpath)
+	free(entry->opath);
+    free(entry->dpath);
     free(entry);
     debug_return_ptr(NULL);
 }
@@ -1033,22 +1145,30 @@ bad:
  * any subsequent files #included via a callback from the parser.
  */
 FILE *
-open_sudoers(const char *path, bool doedit, bool *keepopen)
+open_sudoers(const char *path, char **outfile, bool doedit, bool *keepopen)
 {
     struct sudoersfile *entry;
+    size_t len;
     FILE *fp;
     debug_decl(open_sudoers, SUDOERS_DEBUG_UTIL);
 
-    /* Check for existing entry */
+    /* Check for existing entry using the first file in path. */
+    len = strcspn(path, ":");
     TAILQ_FOREACH(entry, &sudoerslist, entries) {
-	if (strcmp(path, entry->path) == 0)
+	if (strncmp(path, entry->dpath, len) == 0 && entry->dpath[len] == '\0')
 	    break;
     }
     if (entry == NULL) {
+	if (doedit && !edit_includes) {
+	    /* Only edit the main sudoers file. */
+	    if (strncmp(path, path_sudoers, len) != 0 ||
+		    (path_sudoers[len] != '\0' && path_sudoers[len] != ':'))
+		doedit = false;
+	}
 	if ((entry = new_sudoers(path, doedit)) == NULL)
 	    debug_return_ptr(NULL);
 	if ((fp = fdopen(entry->fd, "r")) == NULL)
-	    sudo_fatal("%s", entry->path);
+	    sudo_fatal("%s", entry->opath);
 	TAILQ_INSERT_TAIL(&sudoerslist, entry, entries);
     } else {
 	/* Already exists, open .tmp version if there is one. */
@@ -1057,142 +1177,63 @@ open_sudoers(const char *path, bool doedit, bool *keepopen)
 		sudo_fatal("%s", entry->tpath);
 	} else {
 	    if ((fp = fdopen(entry->fd, "r")) == NULL)
-		sudo_fatal("%s", entry->path);
+		sudo_fatal("%s", entry->opath);
 	    rewind(fp);
 	}
     }
     if (keepopen != NULL)
 	*keepopen = true;
+    if (outfile != NULL) {
+	*outfile = sudo_rcstr_dup(entry->opath);
+	if (*outfile == NULL)
+	    sudo_fatalx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+    }
     debug_return_ptr(fp);
 }
 
-static int
-check_alias(char *name, int type, char *file, int line, int column,
-    bool strict, bool quiet)
-{
-    struct member *m;
-    struct alias *a;
-    int errors = 0;
-    debug_decl(check_alias, SUDOERS_DEBUG_ALIAS);
-
-    if ((a = alias_get(&parsed_policy, name, type)) != NULL) {
-	/* check alias contents */
-	TAILQ_FOREACH(m, &a->members, entries) {
-	    if (m->type != ALIAS)
-		continue;
-	    errors += check_alias(m->name, type, a->file, a->line, a->column,
-		strict, quiet);
-	}
-	alias_put(a);
-    } else {
-	if (!quiet) {
-	    if (errno == ELOOP) {
-		fprintf(stderr, strict ?
-		    U_("Error: %s:%d:%d: cycle in %s \"%s\"") :
-		    U_("Warning: %s:%d:%d: cycle in %s \"%s\""),
-		    file, line, column, alias_type_to_string(type), name);
-	    } else {
-		fprintf(stderr, strict ?
-		    U_("Error: %s:%d:%d: %s \"%s\" referenced but not defined") :
-		    U_("Warning: %s:%d:%d: %s \"%s\" referenced but not defined"),
-		    file, line, column, alias_type_to_string(type), name);
-	    }
-	    fputc('\n', stderr);
-	    if (strict && errorfile == NULL) {
-		errorfile = rcstr_addref(file);
-		errorlineno = line;
-	    }
-	}
-	errors++;
-    }
-
-    debug_return_int(errors);
-}
-
 /*
- * Iterate through the sudoers datastructures looking for undefined
- * aliases or unused aliases.
+ * Support "visudo -x" for backwards compatibility.
+ * To be removed in a future version of sudo.
  */
-static int
-check_aliases(bool strict, bool quiet)
+static void
+export_sudoers(const char *infile, const char *outfile)
 {
-    struct rbtree *used_aliases;
-    struct cmndspec *cs;
-    struct member *m;
-    struct privilege *priv;
-    struct userspec *us;
-    int errors = 0;
-    debug_decl(check_aliases, SUDOERS_DEBUG_ALIAS);
+    char pathbuf[PATH_MAX];
+    int fd;
+    debug_decl(export_sudoers, SUDOERS_DEBUG_UTIL);
 
-    used_aliases = alloc_aliases();
-    if (used_aliases == NULL) {
-	sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
-	debug_return_int(-1);
+    sudo_warnx("%s",
+	U_("the -x option will be removed in a future release"));
+    sudo_warnx("%s",
+	U_("please consider using the cvtsudoers utility instead"));
+
+    /* Export the first sudoers file that exists in the path. */
+    fd = sudo_open_conf_path(infile, pathbuf, sizeof(pathbuf), NULL);
+    if (fd != -1) {
+	close(fd);
+	infile = pathbuf;
     }
-
-    /* Forward check. */
-    TAILQ_FOREACH(us, &parsed_policy.userspecs, entries) {
-	TAILQ_FOREACH(m, &us->users, entries) {
-	    if (m->type == ALIAS) {
-		errors += check_alias(m->name, USERALIAS,
-		    us->file, us->line, us->column, strict, quiet);
-	    }
-	}
-	TAILQ_FOREACH(priv, &us->privileges, entries) {
-	    TAILQ_FOREACH(m, &priv->hostlist, entries) {
-		if (m->type == ALIAS) {
-		    errors += check_alias(m->name, HOSTALIAS,
-			us->file, us->line, us->column, strict, quiet);
-		}
-	    }
-	    TAILQ_FOREACH(cs, &priv->cmndlist, entries) {
-		if (cs->runasuserlist != NULL) {
-		    TAILQ_FOREACH(m, cs->runasuserlist, entries) {
-			if (m->type == ALIAS) {
-			    errors += check_alias(m->name, RUNASALIAS,
-				us->file, us->line, us->column, strict, quiet);
-			}
-		    }
-		}
-		if (cs->runasgrouplist != NULL) {
-		    TAILQ_FOREACH(m, cs->runasgrouplist, entries) {
-			if (m->type == ALIAS) {
-			    errors += check_alias(m->name, RUNASALIAS,
-				us->file, us->line, us->column, strict, quiet);
-			}
-		    }
-		}
-		if ((m = cs->cmnd)->type == ALIAS) {
-		    errors += check_alias(m->name, CMNDALIAS,
-			us->file, us->line, us->column, strict, quiet);
-		}
-	    }
-	}
-    }
-
-    /* Reverse check (destructive) */
-    if (!alias_find_used(&parsed_policy, used_aliases))
-	errors++;
-    free_aliases(used_aliases);
-
-    /* If all aliases were referenced we will have an empty tree. */
-    if (!no_aliases(&parsed_policy) && !quiet)
-	alias_apply(&parsed_policy, print_unused, NULL);
-
-    debug_return_int(strict ? errors : 0);
+    execlp("cvtsudoers", "cvtsudoers", "-f", "json", "-o", outfile,
+	infile, (char *)0);
+    sudo_fatal(U_("unable to execute %s"), "cvtsudoers");
 }
 
+/* Display unused aliases from check_aliases(). */
 static int
 print_unused(struct sudoers_parse_tree *parse_tree, struct alias *a, void *v)
 {
-    fprintf(stderr, U_("Warning: %s:%d:%d: unused %s \"%s\""),
-	a->file, a->line, a->column, alias_type_to_string(a->type), a->name);
-    fputc('\n', stderr);
+    const bool quiet = *((bool *)v);
+
+    if (!quiet) {
+	fprintf(stderr, U_("Warning: %s:%d:%d: unused %s \"%s\""), a->file,
+	    a->line, a->column, alias_type_to_string(a->type), a->name);
+	fputc('\n', stderr);
+    }
     return 0;
 }
 
 static void
-parse_sudoers_options(void)
+parse_sudoers_options(struct sudoers_context *ctx)
 {
     struct plugin_info_list *plugins;
     debug_decl(parse_sudoers_options, SUDOERS_DEBUG_UTIL);
@@ -1214,30 +1255,31 @@ parse_sudoers_options(void)
 	    for (cur = info->options; *cur != NULL; cur++) {
 		const char *errstr, *p;
 		id_t id;
+		mode_t mode;
 
 		if (MATCHES(*cur, "sudoers_file=")) {
-		    sudoers_file = *cur + sizeof("sudoers_file=") - 1;
+		    path_sudoers = *cur + sizeof("sudoers_file=") - 1;
 		    continue;
 		}
 		if (MATCHES(*cur, "sudoers_uid=")) {
 		    p = *cur + sizeof("sudoers_uid=") - 1;
 		    id = sudo_strtoid(p, &errstr);
 		    if (errstr == NULL)
-			sudoers_uid = (uid_t) id;
+			ctx->parser_conf.sudoers_uid = (uid_t)id;
 		    continue;
 		}
 		if (MATCHES(*cur, "sudoers_gid=")) {
 		    p = *cur + sizeof("sudoers_gid=") - 1;
 		    id = sudo_strtoid(p, &errstr);
 		    if (errstr == NULL)
-			sudoers_gid = (gid_t) id;
+			ctx->parser_conf.sudoers_gid = (gid_t)id;
 		    continue;
 		}
 		if (MATCHES(*cur, "sudoers_mode=")) {
 		    p = *cur + sizeof("sudoers_mode=") - 1;
-		    id = (id_t) sudo_strtomode(p, &errstr);
+		    mode = sudo_strtomode(p, &errstr);
 		    if (errstr == NULL)
-			sudoers_mode = (mode_t) id;
+			ctx->parser_conf.sudoers_mode = mode;
 		    continue;
 		}
 	    }
@@ -1267,45 +1309,42 @@ visudo_cleanup(void)
 static void
 quit(int signo)
 {
-    struct sudoersfile *sp;
     struct iovec iov[4];
 
-    TAILQ_FOREACH(sp, &sudoerslist, entries) {
-	if (sp->tpath != NULL)
-	    (void) unlink(sp->tpath);
-    }
+    visudo_cleanup();
 
 #define	emsg	 " exiting due to signal: "
     iov[0].iov_base = (char *)getprogname();
     iov[0].iov_len = strlen(iov[0].iov_base);
-    iov[1].iov_base = emsg;
+    iov[1].iov_base = (char *)emsg;
     iov[1].iov_len = sizeof(emsg) - 1;
     iov[2].iov_base = strsignal(signo);
     iov[2].iov_len = strlen(iov[2].iov_base);
-    iov[3].iov_base = "\n";
+    iov[3].iov_base = (char *)"\n";
     iov[3].iov_len = 1;
     ignore_result(writev(STDERR_FILENO, iov, 4));
     _exit(signo);
 }
 
-static void
-usage(int fatal)
+#define VISUDO_USAGE	"usage: %s [-chqsV] [[-f] sudoers ]\n"
+
+sudo_noreturn static void
+usage(void)
 {
-    (void) fprintf(fatal ? stderr : stdout,
-	"usage: %s [-chqsV] [[-f] sudoers ]\n", getprogname());
-    if (fatal)
-	exit(EXIT_FAILURE);
+    (void) fprintf(stderr, VISUDO_USAGE, getprogname());
+    exit(EXIT_FAILURE);
 }
 
-static void
+sudo_noreturn static void
 help(void)
 {
     (void) printf(_("%s - safely edit the sudoers file\n\n"), getprogname());
-    usage(0);
+    (void) printf(VISUDO_USAGE, getprogname());
     (void) puts(_("\nOptions:\n"
 	"  -c, --check              check-only mode\n"
 	"  -f, --file=sudoers       specify sudoers file location\n"
 	"  -h, --help               display help message and exit\n"
+	"  -I, --no-includes        do not edit include files\n"
 	"  -q, --quiet              less verbose (quiet) syntax error messages\n"
 	"  -s, --strict             strict syntax checking\n"
 	"  -V, --version            display version information and exit\n"));

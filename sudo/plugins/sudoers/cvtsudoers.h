@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: ISC
  *
- * Copyright (c) 2018 Todd C. Miller <Todd.Miller@sudo.ws>
+ * Copyright (c) 2018, 2021-2023 Todd C. Miller <Todd.Miller@sudo.ws>
  *
  * Permission to use, copy, modify, and distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -19,27 +19,28 @@
 #ifndef SUDOERS_CVTSUDOERS_H
 #define SUDOERS_CVTSUDOERS_H
 
-#include "strlist.h"
+#include <strlist.h>
 
 /* Supported input/output formats. */
 enum sudoers_formats {
+    format_csv,
     format_json,
     format_ldif,
     format_sudoers
 };
 
 /* Flags for cvtsudoers_config.defaults */
-#define CVT_DEFAULTS_GLOBAL	0x01
-#define CVT_DEFAULTS_USER	0x02
-#define CVT_DEFAULTS_RUNAS	0x04
-#define CVT_DEFAULTS_HOST	0x08
-#define CVT_DEFAULTS_CMND	0x10
-#define CVT_DEFAULTS_ALL	0xff
+#define CVT_DEFAULTS_GLOBAL	0x01U
+#define CVT_DEFAULTS_USER	0x02U
+#define CVT_DEFAULTS_RUNAS	0x04U
+#define CVT_DEFAULTS_HOST	0x08U
+#define CVT_DEFAULTS_CMND	0x10U
+#define CVT_DEFAULTS_ALL	0xffU
 
 /* Flags for cvtsudoers_config.suppress */
-#define SUPPRESS_DEFAULTS	0x01
-#define SUPPRESS_ALIASES	0x02
-#define SUPPRESS_PRIVS		0x04
+#define SUPPRESS_DEFAULTS	0x01U
+#define SUPPRESS_ALIASES	0x02U
+#define SUPPRESS_PRIVS		0x04U
 
 /* cvtsudoers.conf settings */
 struct cvtsudoers_config {
@@ -47,21 +48,25 @@ struct cvtsudoers_config {
     unsigned int order_increment;
     unsigned int order_padding;
     unsigned int order_max;
-    short defaults;
-    short suppress;
-    bool expand_aliases;
+    unsigned int defaults;
+    unsigned int suppress;
     bool store_options;
+    bool expand_aliases;
     bool prune_matches;
+    bool match_local;
     char *sudoers_base;
     char *input_format;
     char *output_format;
     char *filter;
+    char *logfile;
     char *defstr;
     char *supstr;
+    char *group_file;
+    char *passwd_file;
 };
 
 /* Initial config settings for above. */
-#define INITIAL_CONFIG { 1, 1, 0, 0, CVT_DEFAULTS_ALL, 0, false, true, false }
+#define INITIAL_CONFIG { 1, 1, 0, 0, CVT_DEFAULTS_ALL, 0, true }
 
 #define CONF_BOOL	0
 #define CONF_UINT	1
@@ -77,24 +82,29 @@ struct cvtsudoers_filter {
     struct sudoers_str_list users;
     struct sudoers_str_list groups;
     struct sudoers_str_list hosts;
+    struct sudoers_str_list cmnds;
 };
 
 /* cvtsudoers.c */
 extern struct cvtsudoers_filter *filters;
+void log_warnx(const char * restrict fmt, ...) sudo_printflike(1, 2);
+
+/* cvtsudoers_csv.c */
+bool convert_sudoers_csv(const struct sudoers_parse_tree *parse_tree, const char *output_file, struct cvtsudoers_config *conf);
 
 /* cvtsudoers_json.c */
-bool convert_sudoers_json(struct sudoers_parse_tree *parse_tree, const char *output_file, struct cvtsudoers_config *conf);
+bool convert_sudoers_json(const struct sudoers_parse_tree *parse_tree, const char *output_file, struct cvtsudoers_config *conf);
 
 /* cvtsudoers_ldif.c */
-bool convert_sudoers_ldif(struct sudoers_parse_tree *parse_tree, const char *output_file, struct cvtsudoers_config *conf);
+bool convert_sudoers_ldif(const struct sudoers_parse_tree *parse_tree, const char *output_file, struct cvtsudoers_config *conf);
+
+/* cvtsudoers_merge.c */
+struct sudoers_parse_tree *merge_sudoers(struct sudoers_parse_tree_list *parse_trees, struct sudoers_parse_tree *merged_tree);
 
 /* cvtsudoers_pwutil.c */
 struct cache_item *cvtsudoers_make_pwitem(uid_t uid, const char *name);
 struct cache_item *cvtsudoers_make_gritem(gid_t gid, const char *name);
-struct cache_item *cvtsudoers_make_gidlist_item(const struct passwd *pw, char * const *unused1, unsigned int type);
+struct cache_item *cvtsudoers_make_gidlist_item(const struct passwd *pw, int unusued1,  GETGROUPS_T *unused2, char * const *unused3, unsigned int type);
 struct cache_item *cvtsudoers_make_grlist_item(const struct passwd *pw, char * const *unused1);
-
-/* stubs.c */
-void get_hostname(void);
 
 #endif /* SUDOERS_CVTSUDOERS_H */

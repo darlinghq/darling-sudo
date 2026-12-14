@@ -33,7 +33,7 @@
 #include <limits.h>
 #include <time.h>
 #ifndef __linux__
-# if defined(HAVE_SYSCTL) && defined(KERN_BOOTTIME)
+# if defined(HAVE_SYS_SYSCTL_H)
 #  include <sys/sysctl.h>
 # elif defined(HAVE_GETUTXID)
 #  include <utmpx.h>
@@ -42,7 +42,7 @@
 # endif
 #endif /* !__linux__ */
 
-#include "sudoers.h"
+#include <sudoers.h>
 
 /*
  * Fill in a struct timespec with the time the system booted.

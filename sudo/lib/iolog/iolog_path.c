@@ -28,19 +28,19 @@
 #ifdef HAVE_STDBOOL_H
 # include <stdbool.h>
 #else
-# include "compat/stdbool.h"
+# include <compat/stdbool.h>
 #endif /* HAVE_STDBOOL_H */
 #include <string.h>
 #include <limits.h>
 #include <time.h>
 #include <unistd.h>
 
-#include "sudo_compat.h"
-#include "sudo_debug.h"
-#include "sudo_fatal.h"
-#include "sudo_gettext.h"
-#include "sudo_iolog.h"
-#include "sudo_util.h"
+#include <sudo_compat.h>
+#include <sudo_debug.h>
+#include <sudo_fatal.h>
+#include <sudo_gettext.h>
+#include <sudo_iolog.h>
+#include <sudo_util.h>
 
 /*
  * Expand any escape sequences in inpath, returning the expanded path.
@@ -103,16 +103,16 @@ expand_iolog_path(const char *inpath, char *path, size_t pathlen,
 
     /* Expand strftime escapes as needed. */
     if (strfit) {
+	struct tm tm;
 	time_t now;
-	struct tm *timeptr;
 
 	time(&now);
-	if ((timeptr = localtime(&now)) == NULL)
+	if (localtime_r(&now, &tm) == NULL)
 	    goto bad;
 
 	/* We only call strftime() on the current part of the buffer. */
 	tmpbuf[sizeof(tmpbuf) - 1] = '\0';
-	len = strftime(tmpbuf, sizeof(tmpbuf), path, timeptr);
+	len = strftime(tmpbuf, sizeof(tmpbuf), path, &tm);
 
 	if (len == 0 || tmpbuf[sizeof(tmpbuf) - 1] != '\0')
 	    goto bad;		/* strftime() failed, buf too small? */
